@@ -16,6 +16,7 @@ internal class ListeningSession {
     }
     fun started(trackId: String) { if (id == null) transition(trackId); if (id == trackId) started = true }
     fun heard(trackId: String?, milliseconds: Long) { if (trackId != null && id == trackId && started) heardMs += milliseconds.coerceAtLeast(0) }
+    fun heardAtLeast(trackId: String?, thresholdMs: Long): Boolean = trackId != null && id == trackId && started && heardMs >= thresholdMs
     fun duration(trackId: String?, milliseconds: Long) { if (trackId == id && milliseconds > 0) durationMs = milliseconds }
     fun failed(trackId: String?) { if (trackId == id) failed = true }
     fun earlySkip(trackId: String?): Boolean {

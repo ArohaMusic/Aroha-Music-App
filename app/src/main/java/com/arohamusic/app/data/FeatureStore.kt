@@ -92,6 +92,7 @@ object FeatureCodec {
         put("history", JSONArray(s.history.map { JSONObject().apply {
             put("id", it.trackId); put("day", it.day); put("ms", it.milliseconds)
             put("plays", it.plays); put("skips", it.skips); put("completions", it.completions)
+            if (it.timeMask != 0) put("tm", it.timeMask)
         } }))
     }.toString()
     fun decode(raw: String?): FeatureState {
@@ -155,7 +156,8 @@ object FeatureCodec {
             p.optBoolean("showGlimpses", true)),
             QueueSnapshot(queueTracks, q.optInt("index"), q.optLong("positionMs"), q.optBoolean("shuffle"), q.optInt("repeat"), q.optBoolean("recommendationChain")).sanitized(),
             List(h.length()) { i -> h.getJSONObject(i).let { ListenRecord(it.getString("id"), it.getString("day"),
-                it.optLong("ms").coerceAtLeast(0), it.optInt("plays").coerceAtLeast(0), it.optInt("skips").coerceAtLeast(0), it.optInt("completions").coerceAtLeast(0)) } },
+                it.optLong("ms").coerceAtLeast(0), it.optInt("plays").coerceAtLeast(0), it.optInt("skips").coerceAtLeast(0),
+                it.optInt("completions").coerceAtLeast(0), it.optInt("tm", 0) and 0xF) } },
             List(less.length()) { less.getString(it) }.toSet(), j.optLong("historyEpoch").coerceAtLeast(0), theme, searchPreferences,
             ListenerProfile(j.optJSONObject("profile")?.optString("name").orEmpty(),
                 j.optJSONObject("profile")?.optBoolean("namePromptSeen") ?: false).sanitized(),

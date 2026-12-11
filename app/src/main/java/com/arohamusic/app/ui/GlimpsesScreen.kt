@@ -183,6 +183,7 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
     val dismiss: (() -> Unit) -> Unit = { after -> scope.launch { sheet.hide(); panel = null; after() } }
     val stop = { paused = true; players.forEach { it.player.pause() } }
     val full: (Boolean) -> Unit = { video -> track?.let { item ->
+        vm.recordGlimpse(item, maxOf(engagement.heardMs, 18_000L), completed = true, skipped = false)
         stop(); vm.play(if (video) preview.mediaTrack ?: item else item, ordered = true, watchVideo = video)
         vm.closeGlimpseCollection(); onFullPlayer()
     } }
@@ -349,7 +350,10 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
                             ActionMenuGroup("Playback") {
                                 if (item.source == Source.YOUTUBE) GlimpseOption(Icons.Rounded.Videocam, "Watch full video") { dismiss { full(true) } }
                                 GlimpseOption(Icons.Rounded.Tune, "Video quality") { panel = GlimpsePanel.QUALITY }
-                                GlimpseOption(Icons.Rounded.Radio, "Start radio") { dismiss { stop(); vm.startRadio(item); vm.closeGlimpseCollection(); onFullPlayer() } }
+                                GlimpseOption(Icons.Rounded.Radio, "Start radio") { dismiss {
+                                    vm.recordGlimpse(item, maxOf(engagement.heardMs, 18_000L), completed = true, skipped = false)
+                                    stop(); vm.startRadio(item); vm.closeGlimpseCollection(); onFullPlayer()
+                                } }
                                 GlimpseOption(Icons.AutoMirrored.Rounded.QueueMusic, "Add to queue") { vm.enqueue(item); dismiss {} }
                             }
                             ActionMenuGroup("Your music") {

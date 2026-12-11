@@ -210,7 +210,10 @@ class PlaybackService : MediaLibraryService() {
     private var counted = false
     private var lastTick = SystemClock.elapsedRealtime()
     private var wasPlaying = false
-    @Volatile private var observedId: String? = null
+    private var observedId: String? = null
+    private var lastPositiveQueueTrackId: String? = null
+    private var favoritesInitialized = false
+    private var knownFavorites: Set<String> = emptySet()
     private var accumulatedMs = 0L
     private var lastSnapshot: QueueSnapshot? = null
     private var historyEpoch = 0L
@@ -230,7 +233,8 @@ class PlaybackService : MediaLibraryService() {
     private fun record(id: String, ms: Long = 0, plays: Int = 0, skips: Int = 0, completions: Int = 0) {
         val epoch = historyEpoch
         val day = LocalDate.now()
-        save { app.features.update { if (it.historyEpoch == epoch) it.record(id, day, ms, plays, skips, completions) else it } }
+        val hour = java.time.LocalTime.now().hour
+        save { app.features.update { if (it.historyEpoch == epoch) it.record(id, day, ms, plays, skips, completions, hour = hour) else it } }
     }
 
     private fun limit(): Int {
@@ -254,11 +258,15 @@ class PlaybackService : MediaLibraryService() {
         if (wasPlaying && observedId != null) {
             val heard = (now - lastTick).coerceIn(0, 10_000)
             listeningSession.heard(observedId, heard)
-            if (preferences.analyticsEnabled) accumulatedMs += heard
+            if (preferences.analyticsEnabled && preferences.collectHistory) accumulatedMs += heard
         }
         lastTick = now
         wasPlaying = player.isPlaying
         val id = player.currentMediaItem?.mediaId
+        if (id != null && id != lastPositiveQueueTrackId && listeningSession.heardAtLeast(id, 30_000)) {
+            lastPositiveQueueTrackId = id
+            player.currentMediaItem?.let(::track)?.let { recommendationQueue?.onTrackPositive(it) }
+        }
         if (observedId != id) { flushListening(); observedId = id }
     }
     private fun flushListening() {
@@ -300,11 +308,24 @@ class PlaybackService : MediaLibraryService() {
             sample()
             flushListening()
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
-                listeningSession.complete()?.let { record(it, completions = 1) }
+                listeningSession.complete()?.let { id ->
+                    record(id, completions = 1)
+                    if (id != lastPositiveQueueTrackId) {
+                        lastPositiveQueueTrackId = id
+                        (0 until (exoPlayer?.mediaItemCount ?: 0)).firstNotNullOfOrNull { idx ->
+                            exoPlayer?.getMediaItemAt(idx)?.takeIf { it.mediaId == id }?.let(::track)
+                        }?.let { recommendationQueue?.onTrackPositive(it) }
+                    }
+                }
             }
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) listeningSession.earlySkipCurrent()?.let { record(it, skips = 1) }
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) listeningSession.earlySkipCurrent()?.let { skippedId ->
+                record(skippedId, skips = 1)
+                (0 until (exoPlayer?.mediaItemCount ?: 0)).firstNotNullOfOrNull { idx ->
+                    exoPlayer?.getMediaItemAt(idx)?.takeIf { it.mediaId == skippedId }?.let(::track)
+                }?.let { recommendationQueue?.onEarlySkip(it) }
+            }
             listeningSession.transition(mediaItem?.mediaId, reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
-            if (newListen) counted = false
+            if (newListen) { counted = false; lastPositiveQueueTrackId = null }
             observedId = mediaItem?.mediaId
             recoveryJob?.cancel()
         }
@@ -317,7 +338,10 @@ class PlaybackService : MediaLibraryService() {
                 newPosition.positionMs < 1_000 && listeningSession.restartCompleted(newPosition.mediaItem?.mediaId)) counted = false
             if (reason == Player.DISCONTINUITY_REASON_SEEK && oldPosition.mediaItem?.mediaId != newPosition.mediaItem?.mediaId &&
                 listeningSession.earlySkip(oldPosition.mediaItem?.mediaId)) {
-                oldPosition.mediaItem?.mediaId?.let { id -> record(id, skips = 1) }
+                oldPosition.mediaItem?.let { skippedItem ->
+                    record(skippedItem.mediaId, skips = 1)
+                    track(skippedItem)?.let { recommendationQueue?.onEarlySkip(it) }
+                }
             }
         }
         override fun onEvents(player: Player, events: Player.Events) {
@@ -468,9 +492,17 @@ class PlaybackService : MediaLibraryService() {
             }
         }.also { connectivity.registerDefaultNetworkCallback(it) }
         recommendationQueue = RecommendationQueue(player, serviceScope, related = { item ->
-            val seed = track(item) ?: throw IllegalStateException("Song metadata is unavailable.")
-            app.recommendations.next(seed, app.library.state.first(), app.features.state.first(),
-                excluded = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet())
+            val steering = recommendationQueue?.steering() ?: SessionSteering()
+            val seed = steering.pivotTrack ?: track(item) ?: throw IllegalStateException("Song metadata is unavailable.")
+            app.recommendations.next(
+                seed,
+                app.library.state.first(),
+                app.features.state.first(),
+                excluded = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet(),
+                sessionSkippedArtists = steering.skippedArtists,
+                sessionPositiveArtists = steering.positiveArtists,
+                variation = steering.variation,
+            )
         }, remember = { batch -> save { app.library.update { state ->
             state.copy(savedTracks = rememberTrackMetadata(state.savedTracks, batch))
         } } }, status = { enabled, loading, error -> extras {
@@ -673,7 +705,9 @@ class PlaybackService : MediaLibraryService() {
                     } }
                     if (items.isNotEmpty()) { player.setMediaItems(items, index.coerceAtLeast(0), position); player.prepare(); player.playWhenReady = resume }
                 }
-                if (previous.analyticsEnabled != preferences.analyticsEnabled || historyEpoch != state.historyEpoch) {
+                if (previous.analyticsEnabled != preferences.analyticsEnabled ||
+                    previous.collectHistory != preferences.collectHistory ||
+                    historyEpoch != state.historyEpoch) {
                     accumulatedMs = 0; lastTick = SystemClock.elapsedRealtime()
                     listeningSession.transition(player.currentMediaItem?.mediaId, repeated = true)
                     listeningSession.duration(player.currentMediaItem?.mediaId, player.duration)
@@ -695,6 +729,17 @@ class PlaybackService : MediaLibraryService() {
         }
         serviceScope.launch {
             app.library.observed.collectLatest { state ->
+                if (!favoritesInitialized) {
+                    favoritesInitialized = true
+                    knownFavorites = state.favorites
+                } else {
+                    val newlyLiked = state.favorites - knownFavorites
+                    knownFavorites = state.favorites
+                    val current = exoPlayer?.currentMediaItem
+                    if (current != null && current.mediaId in newlyLiked) {
+                        track(current)?.let { recommendationQueue?.onFavoriteCurrent(it) }
+                    }
+                }
                 session?.notifyChildrenChanged("root", 3, null)
                 session?.notifyChildrenChanged("favorites", state.favorites.size, null)
                 session?.notifyChildrenChanged("playlists", state.playlists.size, null)

@@ -38,28 +38,31 @@ fun DiscoveryScreen(vm: MusicViewModel, mood: String, onMood: (String) -> Unit, 
     val albums by vm.homeAlbums.collectAsStateWithLifecycle()
     val library by vm.library.collectAsStateWithLifecycle()
     val experience by vm.experience.collectAsStateWithLifecycle()
+    val features by vm.features.collectAsStateWithLifecycle()
     val mix by vm.dailyMix.collectAsStateWithLifecycle()
     val refresh by vm.homeRefreshing.collectAsStateWithLifecycle()
     val region by vm.homeRegion.collectAsStateWithLifecycle()
     val profile by vm.profile.collectAsStateWithLifecycle()
     val activeId by vm.activeTrackId.collectAsStateWithLifecycle()
     val metadata by vm.trackIndex.collectAsStateWithLifecycle()
+    val now by produceState(LocalDateTime.now()) { while (true) { value = LocalDateTime.now(); kotlinx.coroutines.delay(60_000) } }
     val recent = remember(library.recentIds, metadata) { library.recentIds.mapNotNull(metadata::get).take(12) }
     val dialOrder = remember { mutableListOf<String>() }
     val dialCandidates = remember(picks.items, mix, trending.items, releases.items) {
         (picks.items + mix + trending.items + releases.items).distinctBy { it.id }
     }
-    val speedDial = remember(library, experience.pinnedPlaylists, dialCandidates, refresh) {
+    val speedDial = remember(library, experience.pinnedPlaylists, dialCandidates, features.lessLikeIds, features.experience.followedArtists, now.hour, refresh) {
         if (refresh) dialOrder.clear()
-        homeSpeedDial(library, experience.pinnedPlaylists, dialCandidates, previousOrder = dialOrder.toList())
+        homeSpeedDial(library, experience.pinnedPlaylists, dialCandidates, previousOrder = dialOrder.toList(),
+            features = features, hour = now.hour, day = now.toLocalDate())
             .also { entries -> dialOrder.clear(); dialOrder.addAll(entries.map { it.key }) }
     }
     val artists = remember(picks.items, recent, experience.followedArtists) {
-        (experience.followedArtists.toList() + (picks.items + recent).flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }).distinct().take(16)
+        (experience.followedArtists.toList() + (picks.items + recent).flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) })
+            .distinctBy { it.trim().removeSuffix(" - Topic").lowercase() }.take(16)
     }
     var addMood by remember { mutableStateOf(false) }
     var allSongs by remember { mutableStateOf<Pair<String, List<Track>>?>(null) }
-    val now by produceState(LocalDateTime.now()) { while (true) { value = LocalDateTime.now(); kotlinx.coroutines.delay(60_000) } }
     val greeting = homeGreeting(profile ?: ListenerProfile(), now)
     val retry = { vm.loadHome(mood, refresh = true) }
     val sections = remember(recent.isEmpty()) { defaultHomeSections.filterNot { it == "recent" && recent.isEmpty() } }
@@ -104,7 +107,7 @@ fun DiscoveryScreen(vm: MusicViewModel, mood: String, onMood: (String) -> Unit, 
                             if (section != "quick" || (!state.loading && state.items.isEmpty())) HomeHeading(homeSectionNames.getValue(section), subtitle, if (state.items.isNotEmpty()) "See all" else null) { allSongs = homeSectionNames.getValue(section) to state.items }
                             HomeTrackContent(state, retry, quickPicks = section == "quick") {
                                 if (section == "quick") {
-                                    QuickPickShelf(state.items, activeId, { vm.play(it) }, onMore,
+                                    QuickPickShelf(state.items, activeId, { vm.play(it, ordered = true) }, onMore,
                                         onPlayAll = { state.items.firstOrNull()?.let { vm.play(it, state.items, ordered = true) } })
                                 } else HomeSongShelf(state.items, ranked = section == "trending") { vm.play(it, state.items) }
                             }

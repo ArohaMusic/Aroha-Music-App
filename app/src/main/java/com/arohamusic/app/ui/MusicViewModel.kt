@@ -35,24 +35,37 @@ class MusicViewModel(private val app: ArohaApplication,
     val experience = features.map { it.experience }.distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, ExperiencePreferences())
     private val analytics = features.map { FeatureState(history = it.history, lessLikeIds = it.lessLikeIds,
-        experience = ExperiencePreferences(followedArtists = it.experience.followedArtists)) }
+        glimpseSignals = it.glimpseSignals,
+        discovery = DiscoveryPreferences(recentSearches = it.discovery.recentSearches),
+        experience = ExperiencePreferences(followedArtists = it.experience.followedArtists, pinnedPlaylists = it.experience.pinnedPlaylists)) }
         .distinctUntilChanged().flowOn(Dispatchers.Default)
     val insights = combine(library, analytics) { library, analytics ->
         LibraryInsights(SmartPlaylist.entries.associateWith { smartPlaylist(it, library, analytics, LocalDate.now()) },
             historyTimeline(library, analytics))
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, LibraryInsights())
-    private val rankingSignals = analytics.map { state -> state.copy(history = state.history.map {
-        it.copy(milliseconds = it.milliseconds / 30_000 * 30_000)
-    }) }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    private val rankingSignals = analytics.map { state -> state.copy(
+        history = state.history.map { it.copy(milliseconds = it.milliseconds / 30_000 * 30_000) },
+        glimpseSignals = state.glimpseSignals.map { it.copy(heardMs = it.heardMs / 10_000 * 10_000) },
+    ) }.distinctUntilChanged().flowOn(Dispatchers.Default)
     private val mixCandidates = MutableStateFlow<List<Track>>(emptyList())
     private val mutableMixLoading = MutableStateFlow(false)
     val mixLoading = mutableMixLoading.asStateFlow()
     private var mixJob: Job? = null
+    private var mixLoadedKey: String? = null
     private val homeTime = flow {
         while (true) { emit(java.time.LocalDateTime.now().withMinute(0).withSecond(0).withNano(0)); delay(60_000) }
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, java.time.LocalDateTime.now())
-    val dailyMix = combine(library, rankingSignals, mixCandidates, homeTime) { library, features, candidates, now ->
-        rankRecommendations(candidates + library.savedTracks, null, library, features, now.toLocalDate(), now.hour, limit = 30)
+    private val mutableHomeSongs = MutableStateFlow(ContentState<Track>(loading = true))
+    val homeSongs = mutableHomeSongs.asStateFlow()
+    // A batch is ranked once when requested. Playback/history/favorite emissions must
+    // never move the song a listener was about to tap.
+    val quickPicks = homeSongs.map { it.copy(items = it.items.take(20)) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ContentState(loading = true))
+    val dailyMix = combine(library, rankingSignals, mixCandidates, quickPicks, homeTime) { library, features, candidates, picks, now ->
+        val ranked = com.arohamusic.app.domain.dailyMix(candidates + library.savedTracks, library, features, now.toLocalDate(), now.hour)
+        val quickIds = picks.items.map { it.id }.toSet()
+        val distinct = ranked.filterNot { it.id in quickIds }
+        if (distinct.size >= 10) distinct else ranked
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val mutableLyrics = MutableStateFlow(LyricsState())
     val lyrics = mutableLyrics.asStateFlow()
@@ -141,8 +154,6 @@ class MusicViewModel(private val app: ArohaApplication,
     private val mutableVideoPlayerRequest = MutableStateFlow<String?>(null)
     val videoPlayerRequest = mutableVideoPlayerRequest.asStateFlow()
     fun consumeVideoPlayerRequest(id: String) { mutableVideoPlayerRequest.compareAndSet(id, null) }
-    private val mutableHomeSongs = MutableStateFlow(ContentState<Track>(loading = true))
-    val homeSongs = mutableHomeSongs.asStateFlow()
     private val mutableHomePlaylists = MutableStateFlow(ContentState<BrowseCollection>(loading = true))
     val homePlaylists = mutableHomePlaylists.asStateFlow()
     private val mutableHomeAlbums = MutableStateFlow(ContentState<BrowseCollection>(loading = true))
@@ -203,10 +214,6 @@ class MusicViewModel(private val app: ArohaApplication,
     private val homeSnapshot = com.arohamusic.app.data.HomeSnapshotStore(java.io.File(app.cacheDir, "home-discovery-v2.json"))
     private var homeRefreshRevision = 0
     private var refreshHomeShelves = false
-    // A batch is ranked once when requested. Playback/history/favorite emissions must
-    // never move the song a listener was about to tap.
-    val quickPicks = homeSongs.map { it.copy(items = it.items.take(20)) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, ContentState(loading = true))
     private val mutablePlayerSuggestions = MutableStateFlow(ContentState<Track>())
     val playerSuggestions = mutablePlayerSuggestions.asStateFlow()
     private var suggestionsTrackId: String? = null
@@ -298,8 +305,10 @@ class MusicViewModel(private val app: ArohaApplication,
         val anchor = glimpseAnchor
         val current = glimpses.value.items
         val index = current.indexOfFirst { it.id == anchor }
-        val prefix = if (index >= 0) current.take(index + 1) else emptyList()
+        // Keep current and the already-preloaded successor untouched so video buffering never aborts.
+        val prefix = if (index >= 0) current.take(minOf(index + 2, current.size)) else emptyList()
         val candidates = current.drop(prefix.size)
+        if (candidates.isEmpty()) return
         glimpseRankingJob = viewModelScope.launch {
             val ranked = withContext(Dispatchers.Default) { rankGlimpses(candidates, library.value, features.value,
                 excluded = prefix.map { it.id }.toSet(), variation = glimpseRound, limit = candidates.size) }
@@ -347,17 +356,32 @@ class MusicViewModel(private val app: ArohaApplication,
                     val region = homeRegion.value ?: MusicRegion(youtube.currentCountry)
                     val queries = homeQueries(region, "For you", LocalDate.now())
                     val seed = seeds.getOrNull(glimpseRound % seeds.size.coerceAtLeast(1))
-                    // A radio follows actual listening/likes; periodically explore regional releases.
-                    if (seed != null && glimpseRound % 3 != 2) {
+                    // Mix personal automix with real music-video searches across rounds so Glimpses
+                    // never stalls on static album covers or one repeated search cursor.
+                    if (seed != null && glimpseRound % 3 == 0) {
                         val radio = withTimeoutOrNull(2_500) { youtube.getRelatedSongs(seed.id) }.orEmpty().map { it.toLibraryTrack() }
                         candidates += radio; related += radio.map { it.id }
                     }
-                    if (candidates.size < 8) {
-                        if (glimpseCursor == null || glimpseQuery.isBlank()) {
-                            val artists = preferredArtists(library.value, features.value)
-                            glimpseQuery = if (seed != null && glimpseRound % 3 != 2) "${seed.artist.removeSuffix(" - Topic")} music"
-                                else if (artists.isNotEmpty() && glimpseRound % 3 != 2) "${artists[glimpseRound % artists.size]} music"
-                                else if (glimpseRound % 2 == 0) queries.trending else queries.newReleases
+                    val freshSoFar = candidates.count { it.id !in excluded }
+                    if (freshSoFar < 8) {
+                        val artists = preferredArtists(library.value, features.value, limit = 5)
+                        val relatedArtists = seed?.let { youtube.cachedRelatedSongs(it.id) }
+                            ?.flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }
+                            ?.distinctBy { it.lowercase() }
+                            ?.filterNot { name -> artists.any { it.equals(name, true) } }
+                            .orEmpty()
+                        val videoPool = (artists + relatedArtists).distinctBy { it.lowercase() }
+                        val desiredQuery = when {
+                            videoPool.isNotEmpty() && glimpseRound % 3 != 2 -> {
+                                val chosen = videoPool[glimpseRound % videoPool.size]
+                                "$chosen official music video"
+                            }
+                            glimpseRound % 2 == 0 -> "${queries.trending} music video"
+                            else -> "${queries.newReleases} music video"
+                        }
+                        if (desiredQuery != glimpseQuery) {
+                            glimpseQuery = desiredQuery
+                            glimpseCursor = null
                         }
                         val page = youtube.searchPage(glimpseQuery, "Videos", glimpseCursor, foreground = true)
                         glimpseCursor = page.next?.takeIf { it.fingerprint != glimpseCursor?.fingerprint }
@@ -612,19 +636,42 @@ class MusicViewModel(private val app: ArohaApplication,
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { mutableMessages.emit("Couldn't clear all history. Please try again.") }
     } }
-    fun refreshDailyMix() {
+    fun refreshDailyMix(force: Boolean = true) {
+        val savedSnapshot = library.value
+        val featuresSnapshot = features.value
+        val tasteKey = recommendationTasteKey(savedSnapshot, featuresSnapshot)
+        if (!force && mixLoadedKey == tasteKey && mixCandidates.value.size > 20) return
+        if (mixJob?.isActive == true && !force) return
         mixJob?.cancel()
         mixJob = viewModelScope.launch {
             mutableMixLoading.value = true
             try {
                 val saved = app.library.state.first()
                 val f = app.features.state.first()
-                val ranked = com.arohamusic.app.domain.dailyMix(saved.savedTracks, saved, f, LocalDate.now())
-                val artists = ranked.filter { it.source == Source.YOUTUBE }.map { it.artist }.distinct().take(3)
+                val preferred = withContext(Dispatchers.Default) { preferredArtists(saved, f, limit = 5) }
+                val seeds = withContext(Dispatchers.Default) { quickPickSeeds(saved, f) }
+                val rediscoverArtists = withContext(Dispatchers.Default) {
+                    smartPlaylist(SmartPlaylist.REDISCOVER, saved, f, LocalDate.now())
+                        .flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }
+                        .distinctBy { it.lowercase() }
+                }
+                val relatedArtists = seeds.flatMap { youtube.cachedRelatedSongs(it.id) }
+                    .flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }
+                    .distinctBy { it.lowercase() }
+                    .filterNot { name -> preferred.any { it.equals(name, true) } }
+                val queryArtists = (relatedArtists.take(2) + rediscoverArtists.take(2) + preferred.drop(1)).distinctBy { it.lowercase() }.take(3)
                 val candidates = mutableListOf<Track>()
-                for (artist in artists) candidates += youtube.searchTracks(artist).first().map { it.toLibraryTrack() }
+                withTimeoutOrNull(6_000) {
+                    seeds.drop(1).firstOrNull()?.let { extraSeed ->
+                        runCatching { youtube.getRelatedSongs(extraSeed.id).map { it.toLibraryTrack() } }.getOrNull()?.let { candidates += it }
+                    }
+                    for (artist in queryArtists) {
+                        runCatching { youtube.searchTracks("$artist songs").first().map { it.toLibraryTrack() } }.getOrNull()?.let { candidates += it }
+                    }
+                }
                 if (candidates.isEmpty()) candidates += mutableHomeSongs.value.items
-                mixCandidates.value = candidates.distinctBy { it.id }
+                mixCandidates.value = (mixCandidates.value + candidates).distinctBy { it.id }.takeLast(120)
+                mixLoadedKey = recommendationTasteKey(saved, f)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { mutableMessages.emit("Couldn't refresh your mix. Your saved songs are still available.") }
             finally { mutableMixLoading.value = false }
@@ -874,7 +921,13 @@ class MusicViewModel(private val app: ArohaApplication,
             try {
                 while (playback.value.buffering) delay(250)
                 val names = youtube.getSongArtists(track.id)
-                if (names.isNotEmpty()) mutableSongCredits.update { values -> (values + (track.id to names)).entries.toList().takeLast(128).associate { it.key to it.value } }
+                if (names.isNotEmpty()) {
+                    mutableSongCredits.update { values -> (values + (track.id to names)).entries.toList().takeLast(128).associate { it.key to it.value } }
+                    val joined = names.joinToString(", ")
+                    if (joined != track.artist && library.value.savedTracks.any { it.id == track.id }) {
+                        remember(track.copy(artist = joined))
+                    }
+                }
                 resolvedCredits += track.id
                 while (resolvedCredits.size > 128) resolvedCredits.remove(resolvedCredits.first())
             } catch (e: CancellationException) { throw e }
@@ -1148,8 +1201,9 @@ class MusicViewModel(private val app: ArohaApplication,
     }
 
     private var homeInterrupted = false
+    private var homeNetworkReady = false
     fun pauseHomeLoading(freezeQuickPicks: Boolean = false) {
-        if (freezeQuickPicks && mutableHomeSongs.value.items.isNotEmpty()) {
+        if (freezeQuickPicks && homeNetworkReady && mutableHomeSongs.value.items.isNotEmpty()) {
             homeQuickBatchReady = true
             homeInterrupted = false
         }
@@ -1193,6 +1247,7 @@ class MusicViewModel(private val app: ArohaApplication,
         if (refresh && mutableHomeRefreshing.value) return
         homeInterrupted = false
         homeQuickBatchReady = false
+        homeNetworkReady = false
         homeJob?.cancel()
         homeShelfJob?.cancel()
         refreshHomeShelves = refresh
@@ -1214,7 +1269,7 @@ class MusicViewModel(private val app: ArohaApplication,
                 val saved = app.library.state.first()
                 val feedback = app.features.state.first()
                 val seeds = withContext(Dispatchers.Default) { quickPickSeeds(saved, feedback) }
-                val preferred = withContext(Dispatchers.Default) { preferredArtists(saved, feedback) }
+                val preferred = withContext(Dispatchers.Default) { preferredArtists(saved, feedback, limit = 5) }
                 val taste = recommendationTasteKey(saved, feedback)
                 val settings = feedback.discovery
                 val region = settings.countryOverride?.let { MusicRegion(it, CountrySource.MANUAL) }
@@ -1246,7 +1301,10 @@ class MusicViewModel(private val app: ArohaApplication,
                 val personalCandidates = if (mood.equals("For you", true)) withContext(Dispatchers.Default) {
                     val familiar = positiveRecommendationTracks(saved, feedback).takeLast(40)
                     val related = seeds.flatMap { youtube.cachedRelatedSongs(it.id) }.map { it.toLibraryTrack() }
-                    (related + familiar).distinctBy { it.id }
+                    val glimpseLiked = feedback.glimpseSignals
+                        .filter { (it.completions > 0 || it.heardMs >= 12_000) && it.skips <= it.completions && it.track.id !in feedback.lessLikeIds }
+                        .map { it.track }
+                    (related + glimpseLiked + familiar).distinctBy { it.id }
                 } else emptyList()
                 val timeQuery = timeOfDayMusicQuery(region, java.time.LocalDateTime.now().hour)
                 val genre = saved.savedTracks.filter { it.id in saved.favorites && it.genre.isNotBlank() }
@@ -1256,37 +1314,57 @@ class MusicViewModel(private val app: ArohaApplication,
                 val discoveryQueries = listOf(queries.trending, timeQuery, queries.newReleases,
                     "${regionalAlbumQuery(region)} songs ${region.queryName}")
                 val turn = ((day.toEpochDay() + revision) % discoveryQueries.size).toInt()
-                val quickQueries = if (!mood.equals("For you", true)) listOf(queries.trending) else buildList {
-                    if (retrievalArtists.isNotEmpty()) {
-                        val rotated = retrievalArtists.drop(revision % retrievalArtists.size) + retrievalArtists.take(revision % retrievalArtists.size)
-                        rotated.take(3).forEach { add("$it songs") }
-                    } else {
-                        add(discoveryQueries[turn])
-                        add(genre?.let { "$it songs ${region.queryName}" } ?: discoveryQueries[(turn + 1) % discoveryQueries.size])
-                    }
-                }.distinct()
                 val previous = if (refresh && !changed) mutableHomeSongs.value.items.map { it.id }.toSet() else emptySet()
                 val relatedIds = mutableSetOf<String>()
+                val similarArtists = mutableSetOf<String>()
+                val sourceRanks = mutableMapOf<String, Int>()
+                fun recordSource(tracks: List<Track>) {
+                    tracks.forEachIndexed { idx, track ->
+                        val prev = sourceRanks[track.id]
+                        if (prev == null || idx < prev) sourceRanks[track.id] = idx
+                    }
+                }
                 val loaded = homeContent(mutableHomeSongs.value) {
                     val candidates = mutableListOf<Track>()
                     var failure: Exception? = null
                     // The overall budget includes lock waits, retries and continuation requests.
                     // Keep partial results if a later source is slow.
                     withTimeoutOrNull(8_000) {
-                        if (mood.equals("For you", true)) withTimeoutOrNull(3_500) {
-                            for (seed in seeds.take(2)) {
+                        if (mood.equals("For you", true)) withTimeoutOrNull(4_000) {
+                            for (seed in seeds.take(3)) {
                                 try {
                                     val related = youtube.getRelatedSongs(seed.id).map { it.toLibraryTrack() }
+                                    recordSource(related)
                                     candidates += related
                                     relatedIds += related.map { it.id }
+                                    similarArtists += related.take(16).flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }
                                 } catch (e: CancellationException) { throw e }
                                 catch (e: Exception) { failure = e }
                             }
                         }
+                        val quickQueries = if (!mood.equals("For you", true)) listOf(queries.trending) else buildList {
+                            if (retrievalArtists.isNotEmpty()) {
+                                val rotated = retrievalArtists.drop(revision % retrievalArtists.size) + retrievalArtists.take(revision % retrievalArtists.size)
+                                rotated.take(3).forEach { add("$it songs") }
+                                // Only expand via related artists if automix returned sparse or narrow artists.
+                                val diverseRelatedCount = candidates.distinctBy { it.id }
+                                    .flatMap { com.arohamusic.app.data.youtube.ArtistNames.fallback(it.artist) }
+                                    .distinctBy { it.lowercase() }.size
+                                if (diverseRelatedCount < 4) {
+                                    similarArtists.filterNot { s -> retrievalArtists.any { it.equals(s, true) } }
+                                        .take(2).forEach { add("$it songs") }
+                                }
+                            } else {
+                                add(discoveryQueries[turn])
+                                add(genre?.let { "$it songs ${region.queryName}" } ?: discoveryQueries[(turn + 1) % discoveryQueries.size])
+                            }
+                        }.distinct().take(3)
                         for ((queryIndex, query) in quickQueries.withIndex()) {
                             try {
                                 val page = youtube.searchPage(query, "Songs", refresh = refresh)
-                                candidates += page.tracks.map { it.toLibraryTrack() }
+                                val pageTracks = page.tracks.map { it.toLibraryTrack() }
+                                recordSource(pageTracks)
+                                candidates += pageTracks
                                 // Follow sparse pages only; source mixing comes before filling a single source.
                                 var cursor = page.next
                                 val seen = mutableSetOf<String>()
@@ -1294,7 +1372,9 @@ class MusicViewModel(private val app: ArohaApplication,
                                 while (quickQueries.size == 1 && candidates.distinctBy { it.id }.size < 20 && cursor != null &&
                                     seen.add(cursor.fingerprint) && pages++ < 2) {
                                     val next = youtube.searchPage(query, "Songs", cursor)
-                                    candidates += next.tracks.map { it.toLibraryTrack() }
+                                    val nextTracks = next.tracks.map { it.toLibraryTrack() }
+                                    recordSource(nextTracks)
+                                    candidates += nextTracks
                                     cursor = next.next
                                 }
                             } catch (e: CancellationException) { throw e }
@@ -1315,7 +1395,12 @@ class MusicViewModel(private val app: ArohaApplication,
                                         } catch (e: CancellationException) { throw e }
                                         catch (e: Exception) { failure = e }
                                     } }.joinAll()
-                                } } finally { pages.filterNotNull().forEach { candidates += it } }
+                                } } finally {
+                                    pages.filterNotNull().forEach { list ->
+                                        recordSource(list)
+                                        candidates += list
+                                    }
+                                }
                                 break
                             }
                         }
@@ -1326,17 +1411,19 @@ class MusicViewModel(private val app: ArohaApplication,
                     val now = LocalDateTime.now()
                     withContext(Dispatchers.Default) {
                         rankQuickPicks(candidates + personalCandidates, saved, feedback, now.toLocalDate(), now.hour,
-                            relatedIds = relatedIds, limit = 40, previousIds = previous, variation = revision)
+                            relatedIds = relatedIds, limit = 40, previousIds = previous, variation = revision,
+                            similarArtists = similarArtists, sourceRanks = sourceRanks)
                     }
                 }
                 if (homeGeneration != generation) return@launch
                 homeQuickBatchReady = true
+                homeNetworkReady = loaded.error == null
                 mutableHomeSongs.value = loaded
                 // End the refresh as soon as this single batch is ready, before lower shelves load.
                 mutableHomeRefreshing.value = false
                 if (loaded.error == null) {
                     homeRefreshRevision = revision
-                    mixCandidates.value = loaded.items
+                    mixCandidates.value = (mixCandidates.value + loaded.items).distinctBy { it.id }.takeLast(120)
                     withContext(Dispatchers.IO) { homeSnapshot.write(region.providerCode, mood, loaded.items, taste) }
                 }
                 loadRequestedHomeSections()
@@ -1354,6 +1441,10 @@ class MusicViewModel(private val app: ArohaApplication,
     }
 
     fun requestHomeSection(section: String) {
+        if (section == "recommended") {
+            refreshDailyMix(force = false)
+            return
+        }
         val key = when (section) { "spotlight", "artists" -> "trending"; else -> section }
         if (key !in setOf("trending", "releases", "playlists", "albums", "videos")) return
         requestedHomeSections.add(key)
