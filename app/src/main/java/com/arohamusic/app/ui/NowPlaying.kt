@@ -89,6 +89,11 @@ private fun NowPlayingContent(vm: MusicViewModel, track: Track, onQueue: () -> U
     val apple = appearance.playerStyle == PlayerStyle.APPLE
     val list = rememberLazyListState()
     LaunchedEffect(track.id) { vm.resetPlayerSuggestions(track) }
+    LaunchedEffect(queueOpen, apple, track.id) {
+        if (apple && queueOpen && suggestions.items.isEmpty() && !suggestions.loading && suggestions.error == null) {
+            vm.loadMorePlayerSuggestions(track)
+        }
+    }
     LaunchedEffect(list, track.id, apple, suggestions.items.size, suggestions.loading, suggestions.error) {
         if (apple) return@LaunchedEffect
         snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index to list.layoutInfo.totalItemsCount }

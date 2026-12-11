@@ -1,12 +1,12 @@
 # Aroha Music privacy
 
-This document describes Aroha Music version 1.1.0, Android application ID `com.arohamusic.app`. Update this document and the bundled copy when behavior changes.
+This document describes Aroha Music version 1.4.0, Android application ID `com.arohamusic.app`. Update this document and the bundled copy when behavior changes.
 
 ## On-device data
 
 Aroha Music stores favorites, playlists, track metadata, queue position, settings, optional profile name, searches, listening history and statistics in app-private storage. Listening Insights are local aggregates, not remote telemetry. Listening analytics and recently played history can be disabled separately in Settings; history can be cleared there.
 
-Quick Picks ranks music locally using likes, recent listening, completed plays (at least 80% actually heard), early skips (under 30 seconds heard) and Not interested feedback. Seeking to the end does not count as completion, and playback failures do not count as skips. Disabling Listening analytics stops recording listening/completion/skip aggregates. Explicit likes and Not interested remain usable separately. These feedback records are not uploaded to Firebase. Fetching recommendations still makes normal provider requests for selected public song IDs or artist searches, as described below.
+Quick Picks, Speed Dial, Daily Mix and Radio rank music locally using likes, playlists, recent searches, preview signals, recent listening, time-of-day listening buckets (morning, day, evening, night), completed plays (at least 80% actually heard), early skips (under 30 seconds heard) and Not interested feedback. Seeking to the end does not count as completion, and playback failures do not count as skips. Disabling Listening analytics stops recording listening/completion/skip aggregates and time-of-day buckets. Explicit likes and Not interested remain usable separately. These feedback records are not uploaded to Firebase. Fetching recommendations still makes normal provider requests for selected public song IDs or artist searches, as described below.
 
 Artwork, lyrics, discovery metadata and stream data may be cached. Offline downloads stay on the device until removed or the app is uninstalled. Local audio import uses Android's document picker and URI grants. Android automatic app backup is disabled.
 

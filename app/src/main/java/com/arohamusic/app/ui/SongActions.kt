@@ -100,6 +100,7 @@ internal fun SongActionsMenu(vm: MusicViewModel, track: Track, current: Boolean,
                     ActionMenuRow(Icons.Rounded.Download, if (existing == null) "Download for offline" else "Retry download", onClick = onDownload)
             }
             if (artists.isNotEmpty() || track.source == Source.YOUTUBE) ActionMenuGroup("Discover & share") {
+                ActionMenuRow(Icons.Rounded.Radio, "Start song radio") { vm.startRadio(track); onClose() }
                 artists.forEach { name ->
                     ActionMenuRow(Icons.Rounded.PersonOutline, if (artists.size == 1) "View artist & albums" else "View $name") { onArtist(name) }
                 }

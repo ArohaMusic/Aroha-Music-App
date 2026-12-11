@@ -281,4 +281,66 @@ class RecommendationQueueTest {
         }
     }
 
+    @Test fun earlySkipPrunesSkippedArtistAndConsecutiveSkipsPivotAnchor() = runBlocking {
+        fun artistSong(id: String, artist: String) = Track(id, id, artist, "", audio.toURI().toString())
+        val requestedSeeds = mutableListOf<String>()
+        withContext(Dispatchers.Main) {
+            chain = RecommendationQueue(player, scope, related = { item ->
+                requestedSeeds += item.mediaId
+                when (item.mediaId) {
+                    "seed" -> listOf(
+                        artistSong("next1", "Keep A"),
+                        artistSong("bad1", "Skip Singer"),
+                        artistSong("keep2", "Keep B"),
+                        artistSong("bad2", "Skip Singer"),
+                        artistSong("keep3", "Keep C"),
+                    )
+                    else -> listOf(
+                        artistSong("pivot1", "Pivot Artist 1"),
+                        artistSong("pivot2", "Pivot Artist 2"),
+                    )
+                }
+            }, remember = {}, targetAhead = 5, lowWater = 2, status = { _, busy, failure -> loading = busy; error = failure })
+            player.setMediaItem(artistSong("seed", "Seed").asMediaItem(recommendationChain = true))
+            player.prepare()
+            chain.sync()
+        }
+        eventually { ids() == listOf("seed", "next1", "bad1", "keep2", "bad2", "keep3") }
+        withContext(Dispatchers.Main) {
+            chain.onTrackPositive(artistSong("seed", "Seed"))
+            // 1st early skip: preserves +1 ("next1") and removes Skip Singer from tail.
+            chain.onEarlySkip(artistSong("s1", "Skip Singer"))
+        }
+        eventually { ids() == listOf("seed", "next1", "keep2", "keep3") }
+        withContext(Dispatchers.Main) {
+            // 2nd consecutive skip pivots tail using positive anchor ("seed") while keeping +1 intact.
+            chain.onEarlySkip(artistSong("s2", "Other Skip"))
+        }
+        eventually { ids().containsAll(listOf("seed", "next1", "pivot1", "pivot2")) && !ids().contains("keep3") }
+        assertTrue(chain.steering().skippedArtists.containsAll(listOf("skip singer", "other skip")))
+    }
+
+    @Test fun favoritingCurrentTrackSteersUpcomingTailWhileKeepingImmediateNext() = runBlocking {
+        fun artistSong(id: String, artist: String) = Track(id, id, artist, "", audio.toURI().toString())
+        withContext(Dispatchers.Main) {
+            chain = RecommendationQueue(player, scope, related = { item ->
+                if (item.mediaId == "seed") listOf(
+                    artistSong("next1", "A"),
+                    artistSong("next2", "B"),
+                    artistSong("stale3", "C"),
+                    artistSong("stale4", "D"),
+                ) else listOf(
+                    artistSong("steered1", "Liked Vibe 1"),
+                    artistSong("steered2", "Liked Vibe 2"),
+                )
+            }, remember = {}, targetAhead = 4, lowWater = 1, status = { _, busy, failure -> loading = busy; error = failure })
+            player.setMediaItem(artistSong("seed", "Seed").asMediaItem(recommendationChain = true))
+            player.prepare()
+            chain.sync()
+        }
+        eventually { ids() == listOf("seed", "next1", "next2", "stale3", "stale4") }
+        withContext(Dispatchers.Main) { chain.onFavoriteCurrent(artistSong("favAnchor", "Favorite Artist")) }
+        eventually { ids().containsAll(listOf("seed", "next1", "next2", "steered1", "steered2")) && !ids().contains("stale3") }
+    }
+
 }

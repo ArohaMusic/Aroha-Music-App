@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.4.0
+
+- Unify on-device recommendations across Quick Picks, Speed Dial, Daily Mix, Glimpses and Radio using full listening history, Glimpse preview engagement, playlists, recent searches, followed artists, like freshness and time-of-day listening buckets (morning, day, evening, night).
+- Add real-time adaptive radio steering: skip early to suppress a skipped artist in the queue tail or pivot after consecutive early skips, and like a playing song to immediately pivot upcoming radio suggestions while keeping the pre-buffered next track uninterrupted.
+- Improve artist diversity with log-scaled multi-artist saturation, same-recording deduplication, consecutive-artist spacing, 1-hop related-track expansion, related-artist fallback and video-first Glimpses discovery.
+- Add a Start song radio action to song menus and automatically load queue suggestions in Apple-style now playing.
+
 ## 1.3.2
 
 - Keep search artwork local to each result row so different artists with the same display name cannot share a transition key and hide one another's portraits during scrolling.
