@@ -43,6 +43,14 @@ import kotlinx.coroutines.withContext
 fun LibraryScreen(vm: MusicViewModel, playlistId: String?, onPlaylist: (String?) -> Unit, onCreate: () -> Unit,
                   onRename: (Playlist) -> Unit, onDelete: (Playlist) -> Unit, onMore: (Track) -> Unit, onSettings: () -> Unit) {
     val savedScreens = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    var previousKey by remember { mutableStateOf(playlistId ?: "library-overview") }
+    val activeKey = playlistId ?: "library-overview"
+    LaunchedEffect(activeKey) {
+        if (previousKey != activeKey && previousKey != "library-overview") {
+            savedScreens.removeState(previousKey)
+        }
+        previousKey = activeKey
+    }
     val motion = motionProfile()
     AnimatedContent(playlistId, transitionSpec = {
         motionTransform(motion, if (targetState == null) -1 else 1)

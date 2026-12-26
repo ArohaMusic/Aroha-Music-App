@@ -59,27 +59,50 @@ data class FeatureState(
         hour: Int? = null): FeatureState {
         if (!preferences.analyticsEnabled || !preferences.collectHistory) return this
         val key = day.toString()
-        val existing = history.find { it.trackId == id && it.day == key } ?: ListenRecord(id, key)
+        val existingIndex = history.indexOfFirst { it.trackId == id && it.day == key }
+        val existing = if (existingIndex >= 0) history[existingIndex] else ListenRecord(id, key)
         val totalMs = existing.milliseconds + ms.coerceAtLeast(0)
         val bucketBit = if (hour != null && (completions > 0 || (ms > 0 && skips == 0 && totalMs >= 30_000))) hourBucketBit(hour) else 0
         val updated = existing.copy(milliseconds = totalMs,
             plays = existing.plays + plays.coerceAtLeast(0), skips = existing.skips + skips.coerceAtLeast(0),
             completions = existing.completions + completions.coerceAtLeast(0),
             timeMask = existing.timeMask or bucketBit)
-        return copy(history = (history.filterNot { it.trackId == id && it.day == key } + updated)
-            .takeLast(20_000))
+        val cap = 20_000
+        val next = ArrayList<ListenRecord>(minOf(history.size + if (existingIndex >= 0) 0 else 1, cap))
+        val drop = (history.size + (if (existingIndex >= 0) 0 else 1) - cap).coerceAtLeast(0)
+        for (i in 0 until history.size) {
+            if (i == existingIndex) continue
+            if (i >= drop || (existingIndex in 0 until drop && i == drop)) {
+                // Keep exact relative order matching filterNot + append + takeLast(20_000)
+                if (next.size < cap - 1) next.add(history[i])
+            }
+        }
+        next.add(updated)
+        return copy(history = next)
     }
 }
 /** Deterministic per-day personal mix weighted by likes, playlists, previews, time habits, and skips. */
 fun dailyMix(candidates: List<Track>, library: LibraryState, features: FeatureState, day: LocalDate, hour: Int = 12): List<Track> {
     val taste = buildTasteProfile(library, features, day)
     val bucketBit = hourBucketBit(hour)
-    val blocked = (library.savedTracks + candidates).filter { it.id in features.lessLikeIds }
+    val artistCache = mutableMapOf<String, Set<String>>()
+    fun keysOf(track: Track) = artistCache.getOrPut(track.artist) { track.artistKeys() }
+    val recordingCache = mutableMapOf<String, String?>()
+    fun recOf(track: Track) = recordingCache.getOrPut(track.id) { track.recordingKey() }
+    fun samePrecomputed(first: Track, second: Track): Boolean {
+        val key = recOf(first) ?: return false
+        return key == recOf(second) && (first.durationSeconds <= 0 || second.durationSeconds <= 0 ||
+            kotlin.math.abs(first.durationSeconds - second.durationSeconds) <= 5)
+    }
+    val blockedByRec = (library.savedTracks + candidates).filter { it.id in features.lessLikeIds }
+        .groupBy { recOf(it) }
+    val dayEpochStr = day.toEpochDay().toString()
     val pool = candidates.distinctBy { it.id }.filter { candidate ->
-        candidate.id !in features.lessLikeIds && blocked.none { it.id != candidate.id && sameRecording(it, candidate) }
+        candidate.id !in features.lessLikeIds &&
+            blockedByRec[recOf(candidate)].orEmpty().none { it.id != candidate.id && samePrecomputed(it, candidate) }
     }.map { track ->
         val records = taste.historyByTrack[track.id].orEmpty()
-        val artists = track.artistKeys()
+        val artists = keysOf(track)
         val artistScore = combineArtistScores(artists.map { taste.artistAffinity[it] ?: 0.0 }).coerceIn(-6.0, 12.0)
         val vibe = track.inferredVibe()
         val genreScore = vibe.genres.maxOfOrNull { taste.genreAffinity[it] ?: 0.0 }?.coerceIn(-2.0, 3.0) ?: 0.0
@@ -95,23 +118,40 @@ fun dailyMix(candidates: List<Track>, library: LibraryState, features: FeatureSt
             records.sumOf { it.milliseconds } / 600_000.0 +
             records.sumOf { it.completions }.coerceAtMost(8) * 1.2 -
             records.sumOf { it.skips } * 2.0 +
-            java.util.Random((day.toEpochDay().toString() + track.id).hashCode().toLong()).nextDouble() * 4.0
-        track to score
+            java.util.Random((dayEpochStr + track.id).hashCode().toLong()).nextDouble() * 4.0
+        Triple(track, score, artists)
     }.toMutableList()
 
     val result = mutableListOf<Track>()
     val artistCounts = mutableMapOf<String, Int>()
+    var last1: Set<String> = emptySet()
+    var last2: Set<String> = emptySet()
     while (pool.isNotEmpty() && result.size < 30) {
-        val last1 = result.lastOrNull()?.artistKeys().orEmpty()
-        val last2 = result.getOrNull(result.size - 2)?.artistKeys().orEmpty()
-        val best = pool.maxBy { (track, score) ->
-            score - track.artistKeys().sumOf { artist ->
-                (if (artist in last1) 12.0 else 0.0) + (if (artist in last2) 5.0 else 0.0) + (artistCounts[artist] ?: 0) * 2.5
+        var bestIdx = 0
+        var bestAdjusted = Double.NEGATIVE_INFINITY
+        for (i in 0 until pool.size) {
+            val (_, score, artists) = pool[i]
+            var penalty = 0.0
+            for (artist in artists) {
+                if (artist in last1) penalty += 12.0
+                if (artist in last2) penalty += 5.0
+                penalty += (artistCounts[artist] ?: 0) * 2.5
+            }
+            val adjusted = score - penalty
+            if (adjusted > bestAdjusted) {
+                bestAdjusted = adjusted
+                bestIdx = i
             }
         }
-        pool.removeAll { it == best || sameRecording(it.first, best.first) }
-        result += best.first
-        best.first.artistKeys().forEach { artistCounts[it] = (artistCounts[it] ?: 0) + 1 }
+        val (bestTrack, _, bestArtists) = pool.removeAt(bestIdx)
+        val bestRec = recOf(bestTrack)
+        if (bestRec != null) {
+            pool.removeAll { (candidate, _, _) -> recOf(candidate) == bestRec && samePrecomputed(candidate, bestTrack) }
+        }
+        result += bestTrack
+        last2 = last1
+        last1 = bestArtists
+        for (artist in bestArtists) artistCounts[artist] = (artistCounts[artist] ?: 0) + 1
     }
     return result
 }

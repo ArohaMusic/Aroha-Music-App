@@ -124,6 +124,10 @@ fun WidePlayerPane(vm: MusicViewModel, track: Track, modifier: Modifier, onExpan
 @UnstableApi
 @Composable
 private fun WidePlayerTransport(vm: MusicViewModel, track: Track) {
+    DisposableEffect(vm) {
+        vm.player.setHighFrequencyProgress(true)
+        onDispose { vm.player.setHighFrequencyProgress(false) }
+    }
     val state by vm.playback.collectAsStateWithLifecycle()
     val duration = state.duration.takeIf { it > 0 } ?: track.durationSeconds * 1000
     state.failure?.let { PlaybackFailureCard(it, track, vm.player::toggle) }

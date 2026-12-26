@@ -23,15 +23,26 @@ class FeatureStore(private val context: Context) {
     private val key = stringPreferencesKey("features_v1")
     // Observers share decoding. Keep state cold so state.first() reads the latest committed edit.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile private var cache: Pair<String, FeatureState>? = null
+    private fun decodeCached(raw: String?): FeatureState {
+        if (raw == null) return FeatureState()
+        val hit = cache
+        if (hit != null && (raw === hit.first || raw == hit.first)) return hit.second
+        return FeatureCodec.decode(raw).also { cache = raw to it }
+    }
     val state = context.featuresDataStore.data.catch {
         if (it is IOException) emit(emptyPreferences()) else throw it
-    }.map { FeatureCodec.decode(it[key]) }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }.map { decodeCached(it[key]) }.distinctUntilChanged().flowOn(Dispatchers.Default)
     val observed = state.shareIn(scope, SharingStarted.Eagerly, replay = 1)
     suspend fun update(transform: (FeatureState) -> FeatureState) = withContext(Dispatchers.IO) {
         context.featuresDataStore.edit {
-            val previous = FeatureCodec.decode(it[key])
+            val previous = decodeCached(it[key])
             val next = transform(previous)
-            if (next != previous) it[key] = FeatureCodec.encode(next)
+            if (next != previous) {
+                val encoded = FeatureCodec.encode(next)
+                cache = encoded to next
+                it[key] = encoded
+            }
         }
     }
 }
@@ -78,23 +89,41 @@ object FeatureCodec {
             put("name", s.profile.name); put("namePromptSeen", s.profile.namePromptSeen)
         })
         put("queue", JSONObject().apply {
-            put("library", JSONObject(LibraryCodec.encode(LibraryState(savedTracks = s.queue.tracks.distinctBy { it.id }))))
+            put("library", LibraryCodec.libraryToJson(LibraryState(savedTracks = s.queue.tracks.distinctBy { it.id })))
             put("ids", JSONArray(s.queue.tracks.map { it.id }))
             put("index", s.queue.index); put("positionMs", s.queue.positionMs)
             put("shuffle", s.queue.shuffle); put("repeat", s.queue.repeat); put("recommendationChain", s.queue.recommendationChain)
         })
-        put("glimpses", JSONArray(s.glimpseSignals.takeLast(300).map { signal -> JSONObject().apply {
-            put("track", JSONObject(LibraryCodec.encode(LibraryState(savedTracks = listOf(signal.track)))))
-            put("heardMs", signal.heardMs); put("completions", signal.completions); put("skips", signal.skips); put("updatedAt", signal.updatedAt)
-        } }))
+        val glimpses = JSONArray()
+        val glimpseStart = (s.glimpseSignals.size - 300).coerceAtLeast(0)
+        for (i in glimpseStart until s.glimpseSignals.size) {
+            val signal = s.glimpseSignals[i]
+            glimpses.put(JSONObject().apply {
+                put("track", LibraryCodec.libraryToJson(LibraryState(savedTracks = listOf(signal.track))))
+                put("heardMs", signal.heardMs); put("completions", signal.completions); put("skips", signal.skips); put("updatedAt", signal.updatedAt)
+            })
+        }
+        put("glimpses", glimpses)
         put("historyEpoch", s.historyEpoch)
         put("lessLikeIds", JSONArray(s.lessLikeIds.toList()))
-        put("history", JSONArray(s.history.map { JSONObject().apply {
-            put("id", it.trackId); put("day", it.day); put("ms", it.milliseconds)
-            put("plays", it.plays); put("skips", it.skips); put("completions", it.completions)
-            if (it.timeMask != 0) put("tm", it.timeMask)
-        } }))
-    }.toString()
+    }.toString().let { prefix ->
+        val sb = StringBuilder(prefix.length + s.history.size * 72)
+        sb.append(prefix, 0, prefix.length - 1)
+        sb.append(",\"history\":[")
+        for (i in 0 until s.history.size) {
+            val h = s.history[i]
+            if (i > 0) sb.append(',')
+            sb.append("{\"id\":").append(JSONObject.quote(h.trackId))
+                .append(",\"day\":").append(JSONObject.quote(h.day))
+                .append(",\"ms\":").append(h.milliseconds)
+                .append(",\"plays\":").append(h.plays)
+                .append(",\"skips\":").append(h.skips)
+                .append(",\"completions\":").append(h.completions)
+            if (h.timeMask != 0) sb.append(",\"tm\":").append(h.timeMask)
+            sb.append('}')
+        }
+        sb.append("]}").toString()
+    }
     fun decode(raw: String?): FeatureState {
         if (raw == null) return FeatureState()
         val j = JSONObject(raw)
@@ -129,7 +158,7 @@ object FeatureCodec {
             lyricBehavior = runCatching { LyricBehavior.valueOf(x.getString("lyricBehavior")) }.getOrDefault(LyricBehavior.WORD)
                 .let { if (x.optInt("lyricDefaultsVersion") < 1) LyricBehavior.WORD else it }).sanitized()
         val q = j.optJSONObject("queue") ?: JSONObject()
-        val library = LibraryCodec.decode(q.optJSONObject("library")?.toString())
+        val library = q.optJSONObject("library")?.let(LibraryCodec::libraryFromJson) ?: LibraryState()
         val ids = q.optJSONArray("ids") ?: JSONArray()
         val metadata = library.savedTracks.associateBy { it.id }
         val queueTracks = List(ids.length()) { ids.getString(it) }.mapNotNull(metadata::get)
@@ -165,7 +194,7 @@ object FeatureCodec {
                 j.optJSONObject("sleepTimer")?.optString("finishTrackId")?.takeIf { it.isNotBlank() && it != "null" }), experience, j.optJSONArray("glimpses")?.let { list ->
                 (0 until minOf(list.length(), 300)).mapNotNull { index -> runCatching {
                     val item = list.getJSONObject(index)
-                    val track = LibraryCodec.decode(item.getJSONObject("track").toString()).savedTracks.firstOrNull() ?: return@runCatching null
+                    val track = LibraryCodec.libraryFromJson(item.getJSONObject("track")).savedTracks.firstOrNull() ?: return@runCatching null
                     GlimpseSignal(track, item.optLong("heardMs").coerceIn(0, 86_400_000), item.optInt("completions").coerceIn(0, 10_000),
                         item.optInt("skips").coerceIn(0, 10_000), item.optLong("updatedAt").coerceAtLeast(0))
                 }.getOrNull() }

@@ -32,17 +32,46 @@ data class LibraryState(
     val likedAt: Map<String, Long> = emptyMap(),
 )
 
-/** Hydrate existing records without losing richer credits or browse context on a later sparse result. */
-fun rememberTrackMetadata(existing: List<Track>, incoming: List<Track>): List<Track> {
+const val MAX_SAVED_TRACKS = 1_500
+
+/** Hydrate existing records without losing richer credits or browse context on a later sparse result.
+ * Bounds unreferenced cache entries while keeping every protected library/playlist/favorite track. */
+fun rememberTrackMetadata(
+    existing: List<Track>,
+    incoming: List<Track>,
+    protectedIds: Set<String> = emptySet(),
+    maxEntries: Int = MAX_SAVED_TRACKS,
+): List<Track> {
+    if (incoming.isEmpty() && existing.size <= maxEntries) return existing
     val tracks = existing.associateByTo(linkedMapOf()) { it.id }
-    incoming.forEach { next ->
+    var changed = false
+    for (next in incoming) {
         val previous = tracks[next.id]
-        tracks[next.id] = if (previous == null) next else next.copy(
+        val merged = if (previous == null) next else previous.copy(
             artist = next.artist.ifBlank { previous.artist }, artwork = next.artwork.ifBlank { previous.artwork },
             album = next.album.ifBlank { previous.album }, genre = next.genre.ifBlank { previous.genre },
             mood = next.mood.ifBlank { previous.mood },
             durationSeconds = next.durationSeconds.takeIf { it > 0 } ?: previous.durationSeconds,
         )
+        if (merged != previous) {
+            tracks[next.id] = merged
+            changed = true
+        }
+    }
+    if (!changed && tracks.size <= maxEntries) return existing
+    if (tracks.size > maxEntries) {
+        val incomingIds = incoming.mapTo(HashSet(incoming.size * 2)) { it.id }
+        val iterator = tracks.entries.iterator()
+        while (tracks.size > maxEntries && iterator.hasNext()) {
+            val id = iterator.next().key
+            if (id !in protectedIds && id !in incomingIds) iterator.remove()
+        }
     }
     return tracks.values.toList()
+}
+
+fun LibraryState.protectedTrackIds(): Set<String> = buildSet {
+    addAll(favorites)
+    addAll(recentIds)
+    for (playlist in playlists) addAll(playlist.trackIds)
 }

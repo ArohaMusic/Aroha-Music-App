@@ -11,14 +11,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.arohamusic.app.domain.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+
+private data class SleepUiState(val remainingSec: Long, val endOfTrack: Boolean, val deadlineEpochMs: Long)
 
 @UnstableApi
 @Composable
 fun ActiveSleepBadge(vm: MusicViewModel) {
-    val features by vm.features.collectAsStateWithLifecycle()
-    if (features.sleepTimer.active) {
-        val state by vm.playback.collectAsStateWithLifecycle()
-        AssistChip(onClick = { vm.sleep(0) }, label = { Text(if (features.sleepTimer.finishTrackId != null) "Sleep after song · Cancel" else "Sleep in ${sleepCountdownLabel(state.sleepRemainingMs)} · Cancel") },
+    val sleepFlow = remember(vm) { vm.features.map { it.sleepTimer }.distinctUntilChanged() }
+    val sleep by sleepFlow.collectAsStateWithLifecycle(vm.features.value.sleepTimer)
+    if (sleep.active) {
+        val stateFlow = remember(vm) {
+            vm.playback.map { SleepUiState(it.sleepRemainingMs / 1_000L, it.sleepEndOfTrack, it.sleepDeadlineEpochMs) }.distinctUntilChanged()
+        }
+        val state by stateFlow.collectAsStateWithLifecycle(
+            SleepUiState(vm.playback.value.sleepRemainingMs / 1_000L, vm.playback.value.sleepEndOfTrack, vm.playback.value.sleepDeadlineEpochMs)
+        )
+        AssistChip(onClick = { vm.sleep(0) }, label = { Text(if (sleep.finishTrackId != null) "Sleep after song · Cancel" else "Sleep in ${sleepCountdownLabel(state.remainingSec * 1_000L)} · Cancel") },
             leadingIcon = { MusicIcon(Icons.Rounded.Bedtime, null, Modifier.size(16.dp)) })
     }
 }
@@ -26,14 +36,19 @@ fun ActiveSleepBadge(vm: MusicViewModel) {
 @UnstableApi
 @Composable
 fun PlayerSleepTimer(vm: MusicViewModel) {
-    val state by vm.playback.collectAsStateWithLifecycle()
-    val features by vm.features.collectAsStateWithLifecycle()
+    val stateFlow = remember(vm) {
+        vm.playback.map { SleepUiState(it.sleepRemainingMs / 1_000L, it.sleepEndOfTrack, it.sleepDeadlineEpochMs) }.distinctUntilChanged()
+    }
+    val state by stateFlow.collectAsStateWithLifecycle(
+        SleepUiState(vm.playback.value.sleepRemainingMs / 1_000L, vm.playback.value.sleepEndOfTrack, vm.playback.value.sleepDeadlineEpochMs)
+    )
+    val sleepFlow = remember(vm) { vm.features.map { it.sleepTimer }.distinctUntilChanged() }
+    val sleep by sleepFlow.collectAsStateWithLifecycle(vm.features.value.sleepTimer)
     var timerDialog by remember { mutableStateOf(false) }
-    val sleep = features.sleepTimer
-    val remainingTimer = if (state.sleepDeadlineEpochMs == sleep.deadlineEpochMs) state.sleepRemainingMs
+    val remainingTimer = if (state.deadlineEpochMs == sleep.deadlineEpochMs) state.remainingSec * 1_000L
         else (sleep.deadlineEpochMs - System.currentTimeMillis()).coerceAtLeast(0)
     val timerLabel = when {
-        sleep.finishTrackId != null -> "End of song${if (state.sleepEndOfTrack && state.sleepRemainingMs > 0) " · ${sleepCountdownLabel(state.sleepRemainingMs)}" else ""}"
+        sleep.finishTrackId != null -> "End of song${if (state.endOfTrack && state.remainingSec > 0) " · ${sleepCountdownLabel(state.remainingSec * 1_000L)}" else ""}"
         sleep.active -> "${sleepCountdownLabel(remainingTimer)} left"
         else -> "Sleep timer"
     }

@@ -37,19 +37,31 @@ private class LyricDrawCache(val shapes: List<LyricWordShape>) {
     val moving = Path()
     val completed = Path()
     private val sung = BooleanArray(shapes.size)
+    private val active = BooleanArray(shapes.size)
+    private var initialized = false
     fun update(position: Long) {
-        moving.reset()
-        var changed = false
-        shapes.forEachIndexed { index, word ->
+        var completedChanged = false
+        var activeChanged = false
+        for (index in shapes.indices) {
+            val word = shapes[index]
             val done = position >= word.timing.endMs
-            if (sung[index] != done) { sung[index] = done; changed = true }
-            if (position >= word.timing.startMs && position < word.timing.endMs && word.width > 0f)
-                word.slices.forEach { moving.addPath(it.path) }
+            if (sung[index] != done) { sung[index] = done; completedChanged = true }
+            val nowActive = position >= word.timing.startMs && position < word.timing.endMs && word.width > 0f
+            if (active[index] != nowActive) { active[index] = nowActive; activeChanged = true }
         }
-        if (changed) {
+        if (!initialized || activeChanged) {
+            moving.reset()
+            for (index in shapes.indices) {
+                if (active[index]) shapes[index].slices.forEach { moving.addPath(it.path) }
+            }
+        }
+        if (!initialized || completedChanged) {
             completed.reset()
-            shapes.forEachIndexed { index, word -> if (sung[index]) word.slices.forEach { completed.addPath(it.path) } }
+            for (index in shapes.indices) {
+                if (sung[index]) shapes[index].slices.forEach { completed.addPath(it.path) }
+            }
         }
+        initialized = true
     }
 }
 
@@ -195,7 +207,8 @@ internal fun LyricVerse(line: LyricLine, nextLineMs: Long?, position: LongState,
         past -> (distance * .6f).coerceAtMost(1.2f)
         else -> (distance * .35f).coerceAtMost(1f)
     }
-    val blur = animateFloatAsState(depth * motion.travelScale, tween(if (reduceMotion) 0 else motion.duration(480)), label = "Lyric depth")
+    val targetBlur = depth * motion.travelScale
+    val blur = animateFloatAsState(targetBlur, tween(if (reduceMotion) 0 else motion.duration(180)), label = "Lyric depth")
     // One shared scroll carries the verse. Counter-bobbing individual rows made the
     // old stagger look like a second, competing scroll and is intentionally absent.
     val ranges = remember(line, nextLineMs, wordSync) { if (wordSync) line.timedRanges(nextLineMs) else emptyList() }
@@ -218,7 +231,8 @@ internal fun LyricVerse(line: LyricLine, nextLineMs: Long?, position: LongState,
         stateDescription = if (active) "Current lyric" else if (past) "Previous lyric" else "Upcoming lyric"
     }.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
         .padding(vertical = when (style) { LyricStyle.APPLE -> 20.dp; LyricStyle.SPOTLIGHT -> 18.dp; else -> 19.dp }, horizontal = 2.dp)) {
-        Box(Modifier.fillMaxWidth().blur(blur.value.dp)) {
+        val blurModifier = if (blur.value > 0.05f) Modifier.blur(blur.value.dp) else Modifier
+        Box(Modifier.fillMaxWidth().then(blurModifier)) {
             Text(line.text.ifBlank { "•••" }, style = textStyle, color = if (active && layout != null) Color.Transparent else Color.White,
                 modifier = Modifier.fillMaxWidth(), onTextLayout = { layout = it })
             if (active) Canvas(Modifier.matchParentSize()) {

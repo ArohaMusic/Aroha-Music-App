@@ -14,6 +14,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.arohamusic.app.domain.Track
 import com.arohamusic.app.playback.AudioVisualization
 
@@ -46,7 +48,10 @@ fun AudioWaveform(playing: Boolean, modifier: Modifier = Modifier) {
 @UnstableApi
 @Composable
 fun AmbientPlayer(vm: MusicViewModel, track: Track, onClose: () -> Unit) {
-    val state by vm.playback.collectAsStateWithLifecycle()
+    val statusFlow = remember(vm) { vm.playback.map { it.playing to it.playWhenReady }.distinctUntilChanged() }
+    val status by statusFlow.collectAsStateWithLifecycle(vm.playback.value.let { it.playing to it.playWhenReady })
+    val playing = status.first
+    val playWhenReady = status.second
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().panelHeaderGestures(onClose).background(Ink).dynamicPlayerBackground(track.artwork).navigationBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
@@ -55,11 +60,11 @@ fun AmbientPlayer(vm: MusicViewModel, track: Track, onClose: () -> Unit) {
             Artwork(track, Modifier.widthIn(max = 320.dp).fillMaxWidth().aspectRatio(1f), highQuality = true)
             Text(track.title, style = ArohaType.PlayerTitleRegular, maxLines = 3, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             Text(track.artist, color = Muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-            AudioWaveform(state.playing)
+            AudioWaveform(playing)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
             Glyph(PlayerIcons.Previous, "Previous", onClick = vm.player::previous)
-            Glyph(if (state.playWhenReady) PlayerIcons.Pause else PlayerIcons.Play, if (state.playWhenReady) "Pause" else "Play", Lavender, vm.player::toggle)
+            Glyph(if (playWhenReady) PlayerIcons.Pause else PlayerIcons.Play, if (playWhenReady) "Pause" else "Play", Lavender, vm.player::toggle)
             Glyph(PlayerIcons.Next, "Next", onClick = vm.player::next)
         }
     }

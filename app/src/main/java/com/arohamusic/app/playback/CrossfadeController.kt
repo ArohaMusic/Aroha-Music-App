@@ -78,7 +78,7 @@ class CrossfadeController(
     private fun startPolling() {
         if (released || poll?.isActive == true) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            while (isActive) { tick(); delay(if (overlapping || handingOff) 16 else 100) }
+            while (isActive) { tick(); delay(if (overlapping || handingOff) 33 else 100) }
         }
         poll = job
         job.start()
@@ -94,6 +94,7 @@ class CrossfadeController(
         // ExoPlayer can defer callbacks during a transition listener. Track the
         // requested value until its callback arrives instead of a stack-local flag.
         ownedVolumeChanges += value
+        if (ownedVolumeChanges.size > 16) ownedVolumeChanges.removeAt(0)
         main.volume = value
     }
     override fun onVolumeChanged(volume: Float) {
@@ -190,6 +191,7 @@ class CrossfadeController(
         val shadow = incoming
         incoming = null; overlapping = false; handingOff = false; internalSeek = false
         outgoingId = null; outgoingIndex = -1; nextItem = null; nextIndex = -1
+        ownedVolumeChanges.clear()
         if (shadow != null) { shadow.release(); releaseIncoming() }
         setMainVolume(rememberedVolume)
     }

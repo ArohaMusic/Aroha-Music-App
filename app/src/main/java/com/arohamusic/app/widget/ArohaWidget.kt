@@ -84,16 +84,31 @@ class ArohaWidget : AppWidgetProvider() {
         private var coverUrl = ""
         private var imageJob: Job? = null
         private var loadingUrl = ""
+        private var lastTitle: String? = null
+        private var lastArtist: String? = null
+        private var lastArtwork: String? = null
+        private var lastPlaying: Boolean? = null
         fun update(context: Context, title: String? = null, playing: Boolean? = null, artist: String? = null, artwork: String? = null) {
             val appContext = context.applicationContext
+            val hasPayload = title != null || playing != null || artist != null || artwork != null
+            if (hasPayload &&
+                (title == null || title == lastTitle) &&
+                (playing == null || playing == lastPlaying) &&
+                (artist == null || artist == lastArtist) &&
+                (artwork == null || artwork == lastArtwork)
+            ) return
+            if (title != null) lastTitle = title
+            if (playing != null) lastPlaying = playing
+            if (artist != null) lastArtist = artist
+            if (artwork != null) lastArtwork = artwork
             val prefs = appContext.getSharedPreferences("widgets", Context.MODE_PRIVATE)
-            if (title != null || playing != null || artist != null || artwork != null) prefs.edit().apply {
+            if (hasPayload) prefs.edit().apply {
                 title?.let { putString("title", it) }; playing?.let { putBoolean("playing", it) }
                 artist?.let { putString("artist", it) }; artwork?.let { putString("artwork", it) }
             }.apply()
             val manager = AppWidgetManager.getInstance(appContext)
             val ids = manager.getAppWidgetIds(ComponentName(appContext, ArohaWidget::class.java))
-            if (ids.isEmpty()) return
+            if (ids.isEmpty()) { cover = null; coverUrl = ""; imageJob?.cancel(); loadingUrl = ""; return }
             val url = prefs.getString("artwork", "").orEmpty()
             if (cover == null && url.isNotBlank() && prefs.getString("coverCacheUrl", "") == url) {
                 cover = BitmapFactory.decodeFile(java.io.File(appContext.cacheDir, "widget-cover.png").path)

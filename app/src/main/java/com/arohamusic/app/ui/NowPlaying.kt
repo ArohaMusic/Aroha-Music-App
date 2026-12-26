@@ -351,6 +351,10 @@ private fun PlayerViewport(modifier: Modifier, header: @Composable () -> Unit,
 @UnstableApi
 @Composable
 internal fun PlayerProgress(vm: MusicViewModel, track: Track, compact: Boolean) {
+    DisposableEffect(vm) {
+        vm.player.setHighFrequencyProgress(true)
+        onDispose { vm.player.setHighFrequencyProgress(false) }
+    }
     val state by vm.playback.collectAsStateWithLifecycle()
     var preview by remember(track.id) { mutableStateOf<Long?>(null) }
     val duration = state.duration.takeIf { it > 0 } ?: track.durationSeconds * 1000

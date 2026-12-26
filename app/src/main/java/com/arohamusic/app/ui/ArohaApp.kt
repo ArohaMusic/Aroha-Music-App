@@ -187,8 +187,18 @@ fun ArohaApp(vm: MusicViewModel) {
     BackHandler(glimpseCollection != null) { vm.closeGlimpseCollection() }
     val navigationContentDuration = motionDuration(MotionTokens.Content)
     val navigationSpatialDuration = motionDuration(MotionTokens.Spatial)
+    val currentRoute = BrowseRoute(destination, artistPage, browsePage, remoteCollection)
+    var previousRouteKey by remember { mutableStateOf(currentRoute.key) }
+    val topLevelKeys = remember { Destination.entries.map { it.name }.toSet() }
+    LaunchedEffect(currentRoute.key) {
+        val prev = previousRouteKey
+        if (prev != currentRoute.key && prev !in topLevelKeys) {
+            screens.removeState(prev)
+        }
+        previousRouteKey = currentRoute.key
+    }
     val page: @Composable () -> Unit = {
-        AnimatedContent(BrowseRoute(destination, artistPage, browsePage, remoteCollection),
+        AnimatedContent(currentRoute,
             contentKey = { it.key }, transitionSpec = {
                 val direction = if (targetState.destination.ordinal < initialState.destination.ordinal ||
                     (initialState.collection != null && targetState.collection == null) ||
@@ -481,8 +491,13 @@ private fun MiniPlayer(vm: MusicViewModel, track: Track, artists: String, state:
 @UnstableApi
 @Composable
 private fun MiniPlayerProgress(vm: MusicViewModel) {
-    val playback by vm.playback.collectAsStateWithLifecycle()
-    PlaybackTimeline(playback.position, playback.duration, playback.bufferedPosition, playback.buffering)
+    val progressFlow = remember(vm) {
+        vm.playback.map { Triple(it.position / 250, it.duration, it.bufferedPosition / 1_000) to it.buffering }.distinctUntilChanged()
+    }
+    val sample by progressFlow.collectAsStateWithLifecycle(
+        Triple(vm.playback.value.position / 250, vm.playback.value.duration, vm.playback.value.bufferedPosition / 1_000) to vm.playback.value.buffering
+    )
+    PlaybackTimeline(sample.first.first * 250, sample.first.second, sample.first.third * 1_000, sample.second)
 }
 
 @Composable
