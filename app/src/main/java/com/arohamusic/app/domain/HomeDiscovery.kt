@@ -26,11 +26,20 @@ fun homeSpeedDial(
     if (capacity == 0) return emptyList()
 
     val metadata = (features.glimpseSignals.map { it.track } + candidates + library.savedTracks).associateBy { it.id }
+    val artistCache = mutableMapOf<String, Set<String>>()
+    fun keysOf(track: Track) = artistCache.getOrPut(track.artist) { track.artistKeys() }
+    val recordingCache = mutableMapOf<String, String?>()
+    fun recOf(track: Track) = recordingCache.getOrPut(track.id) { track.recordingKey() }
+    fun samePrecomputed(first: Track, second: Track): Boolean {
+        val key = recOf(first) ?: return false
+        return key == recOf(second) && (first.durationSeconds <= 0 || second.durationSeconds <= 0 ||
+            kotlin.math.abs(first.durationSeconds - second.durationSeconds) <= 5)
+    }
     val blocked = features.lessLikeIds
-    val blockedRecordings = metadata.values.filter { it.id in blocked }
+    val blockedByRec = metadata.values.filter { it.id in blocked }.groupBy { recOf(it) }
 
     fun isBlocked(track: Track): Boolean = track.id in blocked ||
-        blockedRecordings.any { it.id != track.id && sameRecording(it, track) }
+        blockedByRec[recOf(track)].orEmpty().any { it.id != track.id && samePrecomputed(it, track) }
 
     val playlists = library.playlists.filter { it.id in pinned }.mapNotNull { playlist ->
         val allTracks = playlist.trackIds.distinct().mapNotNull(metadata::get)
@@ -83,12 +92,14 @@ fun homeSpeedDial(
     val remaining = orderedPool.toMutableList()
     val artistCounts = mutableMapOf<String, Int>()
     while (remaining.isNotEmpty() && chosenSongs.size < capacity * 2) {
-        val next = remaining.firstOrNull { track ->
-            track.artistKeys().none { (artistCounts[it] ?: 0) > 0 }
-        } ?: remaining.first()
+        val nextIndex = remaining.indexOfFirst { track ->
+            keysOf(track).none { (artistCounts[it] ?: 0) > 0 }
+        }.takeIf { it >= 0 } ?: 0
+        val next = remaining.removeAt(nextIndex)
+        val nextRec = recOf(next)
+        if (nextRec != null) remaining.removeAll { recOf(it) == nextRec && samePrecomputed(it, next) }
         chosenSongs += next
-        remaining.removeAll { it.id == next.id || sameRecording(it, next) }
-        next.artistKeys().forEach { artistCounts[it] = (artistCounts[it] ?: 0) + 1 }
+        keysOf(next).forEach { artistCounts[it] = (artistCounts[it] ?: 0) + 1 }
     }
 
     val songEntries = chosenSongs.map { SpeedDialEntry("song:${it.id}", it.title, it.artist, it.artwork, listOf(it)) }

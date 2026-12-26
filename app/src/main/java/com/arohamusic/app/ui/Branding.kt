@@ -13,15 +13,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.arohamusic.app.R
 
-/** Original launcher artwork, animated without an extra bitmap decoder or replacement logo. */
+/** Original launcher artwork with a single subtle mount settle so idle Home stays at 0 FPS. */
 @Composable
 internal fun AnimatedBrandMark(modifier: Modifier = Modifier) {
     val moving = motionProfile().enabled && LocalAppearance.current.effects
-    val pulse = if (moving) rememberInfiniteTransition(label = "Vinyl Headset").animateFloat(
-        .98f, 1.035f, infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "Headset pulse").value else 1f
+    val scale = remember { Animatable(if (moving) .94f else 1f) }
+    LaunchedEffect(moving) {
+        if (moving) scale.animateTo(1f, tween(320, easing = FastOutSlowInEasing))
+        else scale.snapTo(1f)
+    }
     Image(painterResource(R.drawable.brand_icon), contentDescription = null,
-        modifier = modifier.graphicsLayer { scaleX = pulse; scaleY = pulse }.clip(RoundedCornerShape(8.dp)))
+        modifier = modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value }.clip(RoundedCornerShape(8.dp)))
 }
 
 /** Shared compact visual size and native touch targets for Home and Search categories. */

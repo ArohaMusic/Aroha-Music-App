@@ -202,7 +202,11 @@ class PlaybackService : MediaLibraryService() {
             val p = exoPlayer
             if (p == null || p.duration == C.TIME_UNSET) 0 else (p.duration - p.currentPosition).coerceAtLeast(0)
         } else sleepTimer.remainingMs(SystemClock.elapsedRealtime())
-        extras { putLong("sleepRemainingMs", remaining); putBoolean("sleepEndOfTrack", spec.finishTrackId != null); putLong("sleepDeadlineEpochMs", spec.deadlineEpochMs) }
+        val remainingSecond = remaining / 1_000L
+        if (remainingSecond != lastSleepSecond || (spec.finishTrackId == null && remaining == 0L)) {
+            lastSleepSecond = remainingSecond
+            extras { putLong("sleepRemainingMs", remaining); putBoolean("sleepEndOfTrack", spec.finishTrackId != null); putLong("sleepDeadlineEpochMs", spec.deadlineEpochMs) }
+        }
         if (spec.finishTrackId == null && remaining == 0L) finishSleepTimer()
     }
     private var ready = false
@@ -215,9 +219,15 @@ class PlaybackService : MediaLibraryService() {
     private var favoritesInitialized = false
     private var knownFavorites: Set<String> = emptySet()
     private var accumulatedMs = 0L
+    private var lastFlushAt = SystemClock.elapsedRealtime()
+    private var lastPersistAt = SystemClock.elapsedRealtime()
     private var lastSnapshot: QueueSnapshot? = null
     private var historyEpoch = 0L
     private var requestedCollectionToken: String? = null
+    private var lastNotifiedFavorites: Set<String>? = null
+    private var lastNotifiedRecent: List<String>? = null
+    private var lastNotifiedPlaylists: Map<String, List<String>>? = null
+    private var lastSleepSecond = -1L
 
     private fun save(block: suspend () -> Unit) {
         app.persistenceScope.launch {
@@ -269,21 +279,30 @@ class PlaybackService : MediaLibraryService() {
         }
         if (observedId != id) { flushListening(); observedId = id }
     }
-    private fun flushListening() {
+    private fun flushListening(force: Boolean = true) {
         val id = observedId ?: return
         val ms = accumulatedMs
+        if (ms <= 0) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastFlushAt < 30_000L) return
         accumulatedMs = 0
-        if (ms > 0) record(id, ms)
+        lastFlushAt = now
+        record(id, ms)
     }
-    private fun persist() {
+    private fun persist(includePosition: Boolean = false) {
         if (!ready) return
         val player = exoPlayer ?: return
+        val now = SystemClock.elapsedRealtime()
+        val rawPos = player.currentPosition.coerceAtLeast(0)
+        val savePosition = includePosition || !player.isPlaying || now - lastPersistAt >= 30_000L
         val snapshot = if (preferences.rememberQueue) QueueSnapshot(
             List(player.mediaItemCount) { track(player.getMediaItemAt(it)) }.filterNotNull(),
-            player.currentMediaItemIndex.coerceAtLeast(0), player.currentPosition.coerceAtLeast(0),
+            player.currentMediaItemIndex.coerceAtLeast(0),
+            if (savePosition) rawPos else (lastSnapshot?.positionMs ?: rawPos),
             player.shuffleModeEnabled, player.repeatMode, recommendationQueue?.enabled == true).sanitized() else QueueSnapshot()
         if (snapshot != lastSnapshot) {
             lastSnapshot = snapshot
+            if (savePosition) lastPersistAt = now
             save { app.features.update { it.copy(queue = snapshot) } }
         }
     }
@@ -367,14 +386,24 @@ class PlaybackService : MediaLibraryService() {
                 com.arohamusic.app.analytics.HealthEvents.record(com.arohamusic.app.analytics.HealthOperation.PLAYBACK, true)
                 counted = true
                 player.currentMediaItem?.let { item ->
-                    track(item)?.let { t -> save { app.library.update { library -> library.copy(
-                        savedTracks = rememberTrackMetadata(library.savedTracks, listOf(t)),
-                        recentIds = if (preferences.collectHistory) (listOf(t.id) + library.recentIds).distinct().take(100) else library.recentIds) } } }
+                    track(item)?.let { t -> save { app.library.update { library ->
+                        val nextRecent = if (preferences.collectHistory) (listOf(t.id) + library.recentIds).distinct().take(100) else library.recentIds
+                        val nextSaved = rememberTrackMetadata(library.savedTracks, listOf(t), library.protectedTrackIds() + nextRecent)
+                        if (nextRecent == library.recentIds && nextSaved === library.savedTracks) library
+                        else library.copy(savedTracks = nextSaved, recentIds = nextRecent)
+                    } } }
                     record(item.mediaId, plays = 1)
                 }
             }
-            flushListening()
-            persist()
+            if (!player.isPlaying || events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY)) {
+                flushListening(force = !player.isPlaying)
+            }
+            if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED, Player.EVENT_REPEAT_MODE_CHANGED,
+                    Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY)) {
+                persist(includePosition = !player.isPlaying || events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY))
+            }
             com.arohamusic.app.widget.ArohaWidget.update(this@PlaybackService, player.currentMediaItem?.mediaMetadata?.title?.toString(),
                 player.playWhenReady && player.playerError == null && player.playbackState != Player.STATE_IDLE,
                 player.currentMediaItem?.mediaMetadata?.artist?.toString(), player.currentMediaItem?.mediaMetadata?.artworkUri?.toString())
@@ -504,7 +533,8 @@ class PlaybackService : MediaLibraryService() {
                 variation = steering.variation,
             )
         }, remember = { batch -> save { app.library.update { state ->
-            state.copy(savedTracks = rememberTrackMetadata(state.savedTracks, batch))
+            val nextSaved = rememberTrackMetadata(state.savedTracks, batch, state.protectedTrackIds())
+            if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
         } } }, status = { enabled, loading, error -> extras {
             putBoolean(RECOMMENDATION_CHAIN, enabled); putBoolean("recommendationLoading", loading); putString("recommendationError", error)
         } })
@@ -516,9 +546,14 @@ class PlaybackService : MediaLibraryService() {
             val nextResolver = resolver
             val sources = DefaultMediaSourceFactory(ResolvingDataSource.Factory(app.media.playbackFactory(nextResolver), nextResolver))
                 .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+            val incomingLoadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(2_500, 8_000, 250, 750)
+                .setBackBuffer(0, false).setTargetBufferBytes(6 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false).build()
             incomingEqualizer?.release()
             val effect = PlaybackEqualizer().also { incomingEqualizer = it; it.apply(preferences.equalizer) }
-            ExoPlayer.Builder(this, VisualizationRenderers(this)).setMediaSourceFactory(sources).build().apply {
+            ExoPlayer.Builder(this, VisualizationRenderers(this)).setMediaSourceFactory(sources)
+                .setLoadControl(incomingLoadControl).build().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 setWakeMode(C.WAKE_MODE_LOCAL)
                 addListener(object : Player.Listener {
@@ -566,7 +601,10 @@ class PlaybackService : MediaLibraryService() {
                         val index = player.mediaItemCount
                         val advance = player.playbackState == Player.STATE_ENDED && player.playWhenReady
                         player.addMediaItems(batch.map { it.asMediaItem(collectionToken = token) })
-                        save { app.library.update { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, batch)) } }
+                        save { app.library.update { state ->
+                            val nextSaved = rememberTrackMetadata(state.savedTracks, batch, state.protectedTrackIds())
+                            if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+                        } }
                         if (advance && batch.isNotEmpty()) { player.seekTo(index, 0); player.prepare() }
                         SessionResult(SessionResult.RESULT_SUCCESS)
                     }
@@ -624,7 +662,13 @@ class PlaybackService : MediaLibraryService() {
                         }
                     }
                     val tracks = normalized.mapNotNull(::track)
-                    save { app.library.update { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, tracks)) } }
+                    val updatedSaved = rememberTrackMetadata(library.savedTracks, tracks, library.protectedTrackIds())
+                    if (updatedSaved !== library.savedTracks) {
+                        save { app.library.update { state ->
+                            val nextSaved = rememberTrackMetadata(state.savedTracks, tracks, state.protectedTrackIds())
+                            if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+                        } }
+                    }
                     normalized.firstOrNull()?.let { PlaybackTrace.mark(it.mediaId, "queue_normalized") }
                     normalized
                     }
@@ -740,15 +784,31 @@ class PlaybackService : MediaLibraryService() {
                         track(current)?.let { recommendationQueue?.onFavoriteCurrent(it) }
                     }
                 }
-                session?.notifyChildrenChanged("root", 3, null)
-                session?.notifyChildrenChanged("favorites", state.favorites.size, null)
-                session?.notifyChildrenChanged("playlists", state.playlists.size, null)
-                session?.notifyChildrenChanged("recent", state.recentIds.size, null)
-                state.playlists.forEach { session?.notifyChildrenChanged("playlist:${it.id}", it.trackIds.size, null) }
+                val favoritesChanged = lastNotifiedFavorites != state.favorites
+                val recentChanged = lastNotifiedRecent != state.recentIds
+                val playlistMap = state.playlists.associate { it.id to it.trackIds }
+                val prevPlaylists = lastNotifiedPlaylists
+                val playlistsChanged = prevPlaylists != playlistMap
+                if (prevPlaylists == null) {
+                    session?.notifyChildrenChanged("root", 3, null)
+                }
+                if (favoritesChanged) session?.notifyChildrenChanged("favorites", state.favorites.size, null)
+                if (playlistsChanged) {
+                    session?.notifyChildrenChanged("playlists", state.playlists.size, null)
+                    state.playlists.forEach { p ->
+                        if (prevPlaylists?.get(p.id) != p.trackIds) {
+                            session?.notifyChildrenChanged("playlist:${p.id}", p.trackIds.size, null)
+                        }
+                    }
+                }
+                if (recentChanged) session?.notifyChildrenChanged("recent", state.recentIds.size, null)
+                lastNotifiedFavorites = state.favorites
+                lastNotifiedRecent = state.recentIds
+                lastNotifiedPlaylists = playlistMap
             }
         }
         serviceScope.launch { while (true) { updateSleepTimer(); delay(1_000) } }
-        serviceScope.launch { while (true) { delay(5_000); sample(); flushListening(); persist(); warmNext() } }
+        serviceScope.launch { while (true) { delay(5_000); sample(); flushListening(force = false); persist(includePosition = false); warmNext() } }
     }
 
     private fun folder(id: String, title: String) = MediaItem.Builder().setMediaId(id).setMediaMetadata(
@@ -766,13 +826,13 @@ class PlaybackService : MediaLibraryService() {
         exoPlayer?.pause()
         exoPlayer?.stop()
         recommendationQueue?.suspendWork()
-        persist()
+        persist(includePosition = true)
         com.arohamusic.app.widget.ArohaWidget.update(this, playing = false)
         stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        sample(); flushListening(); persist()
+        sample(); flushListening(force = true); persist(includePosition = true)
         serviceScope.launch {
             if (app.features.state.first().preferences.stopOnExit) stopPlaybackOnExit()
             else if (session?.player?.playWhenReady != true) { delay(200); stopSelf() }
@@ -782,7 +842,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         networkCallback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         networkCallback = null
-        sample(); flushListening(); persist()
+        sample(); flushListening(force = true); persist(includePosition = true)
         warmJob?.cancel()
         recommendationQueue?.close(); recommendationQueue = null
         crossfade?.release(); crossfade = null

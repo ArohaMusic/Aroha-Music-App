@@ -166,8 +166,15 @@ class LyricsRepository(private val providers: List<LyricsProvider> = listOf(LrcL
     }.getOrNull()
 }
 
-internal class LyricsHttp {
-    private val client = OkHttpClient.Builder().callTimeout(6, TimeUnit.SECONDS).build()
+internal class LyricsHttp(private val client: OkHttpClient = sharedClient) {
+    companion object {
+        internal val sharedClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(5, 2, TimeUnit.MINUTES))
+                .callTimeout(6, TimeUnit.SECONDS)
+                .build()
+        }
+    }
     private val mutex = Mutex()
     private var nextRequestAt = 0L
     suspend fun json(url: HttpUrl, missingCodes: Set<Int> = setOf(404)): String? = mutex.withLock {

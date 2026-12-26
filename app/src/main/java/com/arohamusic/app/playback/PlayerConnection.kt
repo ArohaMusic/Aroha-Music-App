@@ -41,6 +41,7 @@ class PlayerConnection(context: Context, private val scope: CoroutineScope) : Pl
     private var videoSurface: android.view.SurfaceView? = null
     private var closed = false
     private var uiVisible = true
+    private var highFrequencyProgress = 0
     private var queueTimeline: Timeline? = null
     private var cachedQueueIds = emptyList<String>()
     private var cachedUpcoming = emptyList<Int>()
@@ -49,6 +50,12 @@ class PlayerConnection(context: Context, private val scope: CoroutineScope) : Pl
     private var projectionRepeat = Player.REPEAT_MODE_OFF
     private var metadataItem: MediaItem? = null
     private var cachedMetadata: Track? = null
+    private var cachedTracks: Tracks? = null
+    private var cachedAudioMime: String? = null
+    private var cachedSampleRate: Int? = null
+    private var cachedAudioBitrate: Int? = null
+    private var cachedHasVideo = false
+    private var cachedVideoDecoding = false
     private val pending = ArrayDeque<() -> Unit>()
     private var pendingSeek: Pair<String, Long>? = null
     private val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
@@ -65,8 +72,22 @@ class PlayerConnection(context: Context, private val scope: CoroutineScope) : Pl
         if (closed || !uiVisible || poll?.isActive == true) return
         poll = scope.launch { while (isActive) {
             PlaybackTrace.mark(mutable.value.trackId.orEmpty(), "ui_position_poll")
-            snapshot(); delay(if (controller?.isPlaying == true) 100 else 750)
+            snapshot()
+            val delayMs = when {
+                controller?.isPlaying != true -> 1_000L
+                highFrequencyProgress > 0 -> 250L
+                else -> 500L
+            }
+            delay(delayMs)
         } }
+    }
+    /** Active progress scrubbers and timestamp views opt into faster polling only while mounted. */
+    fun setHighFrequencyProgress(enabled: Boolean) {
+        if (closed) return
+        val next = (highFrequencyProgress + if (enabled) 1 else -1).coerceAtLeast(0)
+        val woke = highFrequencyProgress == 0 && next > 0
+        highFrequencyProgress = next
+        if (woke && uiVisible) { poll?.cancel(); poll = null; startPolling() }
     }
     /** Service/listener events keep working; only visible UI needs a progress timer. */
     fun setUiVisible(visible: Boolean) {
@@ -199,33 +220,54 @@ class PlayerConnection(context: Context, private val scope: CoroutineScope) : Pl
                 projectionIndex = p.currentMediaItemIndex; projectionShuffle = p.shuffleModeEnabled; projectionRepeat = p.repeatMode
                 cachedUpcoming = p.upcomingQueueIndices()
             }
-            val audioFormat = p.currentTracks.groups.firstNotNullOfOrNull { group ->
-                if (group.type != C.TRACK_TYPE_AUDIO) null else (0 until group.length).firstNotNullOfOrNull { index ->
-                    if (group.isTrackSelected(index)) group.getTrackFormat(index) else null
+            val currentTracks = p.currentTracks
+            if (currentTracks !== cachedTracks) {
+                cachedTracks = currentTracks
+                var audioFormat: Format? = null
+                var hasVideo = false
+                var videoDecoding = false
+                for (group in currentTracks.groups) {
+                    if (group.type == C.TRACK_TYPE_VIDEO) {
+                        hasVideo = true
+                        if (group.isSelected) videoDecoding = true
+                    } else if (group.type == C.TRACK_TYPE_AUDIO && audioFormat == null) {
+                        for (index in 0 until group.length) {
+                            if (group.isTrackSelected(index)) {
+                                audioFormat = group.getTrackFormat(index)
+                                break
+                            }
+                        }
+                    }
                 }
+                cachedAudioMime = audioFormat?.sampleMimeType
+                cachedSampleRate = audioFormat?.sampleRate?.takeIf { it > 0 }
+                cachedAudioBitrate = audioFormat?.bitrate?.takeIf { it > 0 }
+                cachedHasVideo = hasVideo
+                cachedVideoDecoding = videoDecoding
             }
             if (metadataItem != p.currentMediaItem) {
                 metadataItem = p.currentMediaItem
                 cachedMetadata = metadataItem?.asTrack()
             }
+            val extra = p.sessionExtras
+            val currentMediaId = p.currentMediaItem?.mediaId
             val failure = p.playerError?.let { error ->
-                val extra = p.sessionExtras
                 val kind = extra.getString("failureKind")?.let { runCatching { PlaybackFailureKind.valueOf(it) }.getOrNull() }
-                if (extra.getString("failureTrackId") == p.currentMediaItem?.mediaId && kind != null)
+                if (extra.getString("failureTrackId") == currentMediaId && kind != null)
                     PlaybackFailure(kind, extra.getString("failureTitle").orEmpty(), extra.getString("failureMessage").orEmpty(),
                         extra.getLong("failureRetryAt").takeIf { it > 0 }) else playbackFailure(error)
             }
-            mutable.value = PlaybackState(p.currentMediaItem?.mediaId, p.isPlaying, p.currentPosition,
+            mutable.value = PlaybackState(currentMediaId, p.isPlaying, p.currentPosition,
                 p.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0) ?: 0,
                 p.playbackState == Player.STATE_BUFFERING || (p.playbackState == Player.STATE_IDLE && p.playWhenReady && p.mediaItemCount > 0), p.shuffleModeEnabled, p.repeatMode,
                 cachedQueueIds,
                 failure?.message,
-                p.sessionExtras.takeIf { it.getString("bitrateTrackId") == p.currentMediaItem?.mediaId }?.getInt("bitrate")?.takeIf { it > 0 }
-                    ?: audioFormat?.bitrate?.takeIf { it > 0 }, p.sessionExtras.takeIf { it.containsKey("eqAvailable") }?.getBoolean("eqAvailable"), p.sessionExtras.getString("eqStatus"), p.sessionExtras.getBoolean(RECOMMENDATION_CHAIN), p.sessionExtras.getBoolean("recommendationLoading"), p.sessionExtras.getString("recommendationError"), p.nextMediaItemIndex, p.sessionExtras.getLong("sleepRemainingMs"),
-                p.sessionExtras.getBoolean("sleepEndOfTrack"), p.sessionExtras.getLong("sleepDeadlineEpochMs"), p.bufferedPosition.coerceAtLeast(0), p.playWhenReady, p.currentMediaItemIndex, cachedUpcoming,
-                audioMimeType = audioFormat?.sampleMimeType, sampleRate = audioFormat?.sampleRate?.takeIf { it > 0 },
-                failure = failure, metadataTrack = cachedMetadata, hasVideo = p.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO },
-                videoDecoding = p.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected },
+                extra.takeIf { it.getString("bitrateTrackId") == currentMediaId }?.getInt("bitrate")?.takeIf { it > 0 }
+                    ?: cachedAudioBitrate, extra.takeIf { it.containsKey("eqAvailable") }?.getBoolean("eqAvailable"), extra.getString("eqStatus"), extra.getBoolean(RECOMMENDATION_CHAIN), extra.getBoolean("recommendationLoading"), extra.getString("recommendationError"), p.nextMediaItemIndex, extra.getLong("sleepRemainingMs"),
+                extra.getBoolean("sleepEndOfTrack"), extra.getLong("sleepDeadlineEpochMs"), p.bufferedPosition.coerceAtLeast(0), p.playWhenReady, p.currentMediaItemIndex, cachedUpcoming,
+                audioMimeType = cachedAudioMime, sampleRate = cachedSampleRate,
+                failure = failure, metadataTrack = cachedMetadata, hasVideo = cachedHasVideo,
+                videoDecoding = cachedVideoDecoding,
                 videoWidth = p.videoSize.width, videoHeight = p.videoSize.height)
         }
     }

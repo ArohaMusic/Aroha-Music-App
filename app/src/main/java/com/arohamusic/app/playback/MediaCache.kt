@@ -65,9 +65,14 @@ class MediaCache(private val context: Context,
             .setLength(if (spec.length < 0) remaining else minOf(spec.length, remaining)).build()
     }
 
+    private val streamingKeyIndex = HashMap<String, MutableSet<String>>()
+    private fun indexStreamingKey(id: String, key: String) = synchronized(streamingKeyIndex) {
+        streamingKeyIndex.getOrPut(id) { LinkedHashSet() }.add(key)
+    }
     internal fun rememberFormat(id: String, limit: Int, key: String, stream: com.arohamusic.app.data.youtube.ResolvedAudioStream) {
         if (stream.formatIdentity == null || stream.hasVideo) return
         val length = stream.contentLength?.takeIf { it > 0 } ?: return
+        indexStreamingKey(id, key)
         val old = streamingCache.getContentMetadata(key)
         if (old.get("geyam.id", "") == id && old.get("geyam.limit", -1L) == limit.toLong()) return
         streamingCache.applyContentMetadataMutations(key, ContentMetadataMutations()
@@ -76,9 +81,24 @@ class MediaCache(private val context: Context,
     }
     internal fun forgetFormat(key: String) {
         streamingCache.applyContentMetadataMutations(key, ContentMetadataMutations().remove("geyam.id"))
+        if (key.startsWith("youtube-audio/")) {
+            val id = key.substringAfter("youtube-audio/").substringBefore('/')
+            synchronized(streamingKeyIndex) { streamingKeyIndex[id]?.remove(key) }
+        }
     }
     internal fun cachedAudio(spec: DataSpec, id: String, limit: Int, expectedKey: String? = null): Pair<DataSpec, Int?>? {
-        for (key in streamingCache.keys.filter { it.startsWith("youtube-audio/$id/") && (expectedKey == null || it == expectedKey) }) {
+        val candidates: List<String> = if (expectedKey != null) {
+            listOf(expectedKey)
+        } else {
+            val indexed = synchronized(streamingKeyIndex) { streamingKeyIndex[id]?.toList() }
+            if (indexed != null) indexed
+            else {
+                val found = streamingCache.keys.filter { it.startsWith("youtube-audio/$id/") }
+                synchronized(streamingKeyIndex) { streamingKeyIndex[id] = LinkedHashSet(found) }
+                found
+            }
+        }
+        for (key in candidates) {
             val metadata = streamingCache.getContentMetadata(key)
             if (metadata.get("geyam.id", "") != id || metadata.get("geyam.limit", -1L) != limit.toLong()) continue
             val remaining = metadata.get("geyam.length", -1L) - spec.position

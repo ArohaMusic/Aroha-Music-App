@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.4.1
+
+- Eliminate playback lag and disk write storms by flushing listening time and queue position less frequently during continuous playback (while still saving immediately on pause, seek, track change, and exit) and removing redundant JSON string round-trips in storage codecs.
+- Fix unbounded memory growth by capping unreferenced cached track metadata (while protecting all favorites, playlists, and recent tracks), releasing transient route saved state on navigation close, removing per-row saved-state keys from reveal animations, clearing widget bitmaps when no widget is placed, and bounding the crossfade player buffer.
+- Speed up Daily Mix and Speed Dial ranking by precomputing recording and artist keys instead of repeating Unicode normalization inside nested loops.
+- Reduce CPU, GPU, and network overhead during playback by using adaptive player progress polling, narrowing UI state collectors, skipping background Glimpses video extraction while audio is playing, sharing one OkHttpClient across lyrics providers, indexing cached audio keys, optimizing lyrics path updates and zero-radius blur, isolating Glimpses progress updates, deduplicating widget/Android Auto updates, and replacing the idle logo pulse with a single entrance settle.
+
 ## 1.4.0
 
 - Unify on-device recommendations across Quick Picks, Speed Dial, Daily Mix, Glimpses and Radio using full listening history, Glimpse preview engagement, playlists, recent searches, followed artists, like freshness and time-of-day listening buckets (morning, day, evening, night).

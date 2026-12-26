@@ -59,21 +59,23 @@ internal fun <T> AnimatedContentTransitionScope<T>.motionTransform(profile: Moti
         SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() })
 }
 
-/** Reveal once per saved item identity. Stagger is bounded even in very long lists. */
+private val revealedKeys = object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > 256
+}
+
+/** Reveal once per bounded key cache without bloating Activity saved-state Bundles. */
 internal fun Modifier.motionReveal(key: String, index: Int = 0): Modifier = composed {
     val profile = motionProfile()
-    var appeared by rememberSaveable(key) { mutableStateOf(false) }
-    val progress = remember(key) { Animatable(if (appeared || !profile.enabled) 1f else 0f) }
+    val alreadyAppeared = remember(key) { revealedKeys.containsKey(key) }
+    if (!profile.enabled || alreadyAppeared) return@composed this
+    val progress = remember(key) { Animatable(0f) }
     val distance = with(LocalDensity.current) { 24.dp.toPx() } * profile.travelScale
     LaunchedEffect(key, profile.enabled) {
-        if (!profile.enabled || appeared) progress.snapTo(1f)
-        else {
-            progress.animateTo(1f, tween(profile.duration(MotionTokens.Entrance), profile.delay(index), FastOutSlowInEasing))
-            appeared = true
-        }
+        progress.animateTo(1f, tween(profile.duration(MotionTokens.Entrance), profile.delay(index), FastOutSlowInEasing))
+        revealedKeys[key] = true
     }
     graphicsLayer {
-        alpha = if (profile.enabled) progress.value else 1f
+        alpha = progress.value
         translationY = (1f - progress.value) * distance
         val scale = if (profile.expressive) .975f + .025f * progress.value else 1f
         scaleX = scale; scaleY = scale

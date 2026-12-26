@@ -38,7 +38,7 @@ fun DiscoveryScreen(vm: MusicViewModel, mood: String, onMood: (String) -> Unit, 
     val albums by vm.homeAlbums.collectAsStateWithLifecycle()
     val library by vm.library.collectAsStateWithLifecycle()
     val experience by vm.experience.collectAsStateWithLifecycle()
-    val features by vm.features.collectAsStateWithLifecycle()
+    val features by vm.dialFeatures.collectAsStateWithLifecycle()
     val mix by vm.dailyMix.collectAsStateWithLifecycle()
     val refresh by vm.homeRefreshing.collectAsStateWithLifecycle()
     val region by vm.homeRegion.collectAsStateWithLifecycle()

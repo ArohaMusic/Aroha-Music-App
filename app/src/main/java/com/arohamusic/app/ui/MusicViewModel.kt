@@ -42,11 +42,12 @@ class MusicViewModel(private val app: ArohaApplication,
     val insights = combine(library, analytics) { library, analytics ->
         LibraryInsights(SmartPlaylist.entries.associateWith { smartPlaylist(it, library, analytics, LocalDate.now()) },
             historyTimeline(library, analytics))
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, LibraryInsights())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryInsights())
     private val rankingSignals = analytics.map { state -> state.copy(
         history = state.history.map { it.copy(milliseconds = it.milliseconds / 30_000 * 30_000) },
         glimpseSignals = state.glimpseSignals.map { it.copy(heardMs = it.heardMs / 10_000 * 10_000) },
     ) }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    val dialFeatures = rankingSignals.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FeatureState())
     private val mixCandidates = MutableStateFlow<List<Track>>(emptyList())
     private val mutableMixLoading = MutableStateFlow(false)
     val mixLoading = mutableMixLoading.asStateFlow()
@@ -66,7 +67,7 @@ class MusicViewModel(private val app: ArohaApplication,
         val quickIds = picks.items.map { it.id }.toSet()
         val distinct = ranked.filterNot { it.id in quickIds }
         if (distinct.size >= 10) distinct else ranked
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     private val mutableLyrics = MutableStateFlow(LyricsState())
     val lyrics = mutableLyrics.asStateFlow()
     private var lyricsJob: Job? = null
@@ -284,16 +285,16 @@ class MusicViewModel(private val app: ArohaApplication,
         }
     }
     private fun warmGlimpses() {
-        if (!features.value.preferences.showGlimpses || !appVisible || glimpseViewCount > 0 || glimpseWarmJob?.isActive == true) return
+        // Never compete with active audio/video playback for extraction or decoder resources.
+        if (!features.value.preferences.showGlimpses || !appVisible || glimpseViewCount > 0 ||
+            playback.value.playWhenReady || glimpseWarmJob?.isActive == true) return
         val tracks = glimpses.value.items.take(2)
         if (tracks.isEmpty()) return
         glimpseWarmJob = viewModelScope.launch {
             for (track in tracks) {
                 try {
-                    if (playback.value.playWhenReady) {
-                        withTimeout(5_000) { while (playback.value.buffering) delay(150) }
-                        glimpseSources.resolve(track, preferences.value.glimpseQuality)
-                    } else glimpseSources.warm(track, preferences.value.glimpseQuality)
+                    if (playback.value.playWhenReady) return@launch
+                    glimpseSources.warm(track, preferences.value.glimpseQuality)
                 }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { /* Opening the tab retains its explicit retry path. */ }
@@ -447,10 +448,11 @@ class MusicViewModel(private val app: ArohaApplication,
             if (appVisible && glimpses.value.items.isEmpty()) loadGlimpses()
         }
         viewModelScope.launch {
-            combine(library, features) { saved, state ->
-                recommendationTasteKey(saved, state) + state.glimpseSignals.hashCode()
-            }.distinctUntilChanged().flowOn(Dispatchers.Default).collectLatest {
-                delay(200); rerankGlimpses()
+            combine(library, rankingSignals) { saved, state ->
+                if (!features.value.preferences.showGlimpses || glimpses.value.items.isEmpty()) ""
+                else recommendationTasteKey(saved, state) + state.glimpseSignals.hashCode()
+            }.distinctUntilChanged().flowOn(Dispatchers.Default).collectLatest { key ->
+                if (key.isNotEmpty()) { delay(500); rerankGlimpses() }
             }
         }
     }
@@ -503,16 +505,23 @@ class MusicViewModel(private val app: ArohaApplication,
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { mutableMessages.emit("Couldn't save your library. Please try again.") }
     } }
-    private fun remember(track: Track) = edit { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, listOf(track))) }
+    private fun remember(track: Track) = edit { state ->
+        val nextSaved = rememberTrackMetadata(state.savedTracks, listOf(track), state.protectedTrackIds())
+        if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+    }
     fun play(track: Track, queue: List<Track> = listOf(track), startPosition: Long = 0, ordered: Boolean = false, recommendationChain: Boolean = true,
         collectionToken: String? = null, watchVideo: Boolean = false) {
         PlaybackTrace.mark(track.id, "ui_selection")
+        glimpseWarmJob?.cancel(); glimpseSources.pauseWarmup()
         mutableVideoPlayerRequest.value = track.id.takeIf { watchVideo }
         app.cancelCollectionContinuation()
         searchGroupJobs.values.forEach { it.cancel() }
         // Persist every queue entry's metadata so changing the search results does not make
         // future songs disappear from the UI. These records contain IDs, never signed URLs.
-        edit { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, queue + track)) }
+        edit { state ->
+            val nextSaved = rememberTrackMetadata(state.savedTracks, queue + track, state.protectedTrackIds())
+            if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+        }
         playingTracks.value = (queue + track).distinctBy { it.id }
         // Freeze the visible batch while cancelling lower-priority provider work.
         pauseHomeLoading(freezeQuickPicks = true)
@@ -605,7 +614,10 @@ class MusicViewModel(private val app: ArohaApplication,
             val importer = com.arohamusic.app.data.LocalAudioImporter(app)
             uris.take(500).forEach { uri -> try { imported += importer.read(uri) } catch (e: CancellationException) { throw e } catch (_: Exception) { failed++ } }
         }
-        if (imported.isNotEmpty()) app.library.update { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, imported)) }
+        if (imported.isNotEmpty()) app.library.update { state ->
+            val nextSaved = rememberTrackMetadata(state.savedTracks, imported, state.protectedTrackIds())
+            if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+        }
         mutableMessages.emit("Imported ${imported.size} audio files${if (failed > 0) " · $failed couldn't be read" else ""}")
     } }
     fun updatePreferences(transform: (ListeningPreferences) -> ListeningPreferences) { viewModelScope.launch {
@@ -620,7 +632,10 @@ class MusicViewModel(private val app: ArohaApplication,
     } }
     fun lessLike(track: Track) { viewModelScope.launch {
         try {
-            app.library.update { it.copy(savedTracks = rememberTrackMetadata(it.savedTracks, listOf(track))) }
+            app.library.update { state ->
+                val nextSaved = rememberTrackMetadata(state.savedTracks, listOf(track), state.protectedTrackIds())
+                if (nextSaved === state.savedTracks) state else state.copy(savedTracks = nextSaved)
+            }
             app.features.update { it.copy(lessLikeIds = it.lessLikeIds + track.id) }
             mutableHomeSongs.update { it.copy(items = it.items.filterNot { song -> song.id == track.id }) }
             mutableMessages.emit("Removed from your recommendations")

@@ -151,6 +151,10 @@ private fun Modifier.expandLyricsOnRead(enabled: Boolean, expand: () -> Unit): M
 @UnstableApi
 @Composable
 private fun LyricsPlaybackControls(vm: MusicViewModel) {
+    DisposableEffect(vm) {
+        vm.player.setHighFrequencyProgress(true)
+        onDispose { vm.player.setHighFrequencyProgress(false) }
+    }
     val state by vm.playback.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp)) {
         PlaybackTimeline(state.position, state.duration, state.bufferedPosition, state.buffering,

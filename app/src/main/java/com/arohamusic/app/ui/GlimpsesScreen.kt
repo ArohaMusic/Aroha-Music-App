@@ -175,7 +175,7 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
     LaunchedEffect(track?.id, preview.playing) {
         if (preview.playing) { delay(2_000); track?.let(vm::requestSongArtists) }
     }
-    LaunchedEffect(slot, foreground, track?.id, canPlay) { if (foreground) while (isActive) { preview.updateProgress(); engagement.sample(preview.playing && canPlay); delay(100) } }
+    LaunchedEffect(slot, foreground, track?.id, canPlay) { if (foreground) while (isActive) { preview.updateProgress(); engagement.sample(preview.playing && canPlay); delay(250) } }
     LaunchedEffect(collection) { if (collection == null && feed.items.isEmpty()) vm.loadGlimpses() }
     LaunchedEffect(pager.currentPage, tracks.size, feed.loading, feed.error) {
         if (collection == null && tracks.isNotEmpty() && pager.currentPage >= tracks.size - 5 && !feed.loading && feed.error == null) vm.loadGlimpses()
@@ -210,7 +210,7 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
                 Text(if (collection != null) "No previews available" else "Couldn't load videos", color = Color.White)
                 if (collection == null) MotionTextButton(onClick = { vm.loadGlimpses(refresh = true) }) { Text("Retry", color = Color.White) }
             }
-        } else VerticalPager(state = pager, beyondViewportPageCount = 1, pageSpacing = 0.dp,
+        } else VerticalPager(state = pager, beyondViewportPageCount = if (memoryTight) 0 else 1, pageSpacing = 0.dp,
             flingBehavior = PagerDefaults.flingBehavior(pager, pagerSnapDistance = PagerSnapDistance.atMost(1), snapPositionalThreshold = .25f,
                 snapAnimationSpec = if (motion.enabled) spring(dampingRatio = motion.damping, stiffness = Spring.StiffnessMediumLow) else snap()),
             modifier = Modifier.fillMaxSize(), key = { tracks[it].id }) { index ->
@@ -279,7 +279,7 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
                     }
                     GlimpseIcon(Icons.Rounded.PlayArrow, "Play full song", background = true) { full(false) }
                 }
-                if (selected) LinearProgressIndicator(progress = { preview.progress }, modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp), color = Color.White.copy(alpha = .8f), trackColor = Color.White.copy(alpha = .15f), drawStopIndicator = {})
+                if (selected) GlimpseProgressBar(preview, Modifier.align(Alignment.BottomCenter))
             }
         }
         Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -379,6 +379,13 @@ private fun GlimpsesContent(vm: MusicViewModel, collection: GlimpseCollection? =
             }
         }
     }
+}
+
+@UnstableApi
+@Composable
+private fun GlimpseProgressBar(preview: GlimpsePlayer, modifier: Modifier = Modifier) {
+    LinearProgressIndicator(progress = { preview.progress }, modifier = modifier.fillMaxWidth().height(2.dp),
+        color = Color.White.copy(alpha = .8f), trackColor = Color.White.copy(alpha = .15f), drawStopIndicator = {})
 }
 
 @Composable

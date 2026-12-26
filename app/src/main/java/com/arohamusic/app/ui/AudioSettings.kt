@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.arohamusic.app.domain.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
@@ -19,7 +21,8 @@ import androidx.compose.ui.semantics.*
 @UnstableApi
 @Composable
 fun AudioSettings(vm: MusicViewModel, preferences: ListeningPreferences) {
-    val playback by vm.playback.collectAsStateWithLifecycle()
+    val eqStatusFlow = remember(vm) { vm.playback.map { it.eqStatus }.distinctUntilChanged() }
+    val eqStatus by eqStatusFlow.collectAsStateWithLifecycle(vm.playback.value.eqStatus)
     Text("Track transitions", style = MaterialTheme.typography.titleLarge)
     TransitionMode.entries.forEach { mode ->
         Row(Modifier.fillMaxWidth().motionClickable { vm.updatePreferences { it.copy(transitionMode = mode) } }, verticalAlignment = Alignment.CenterVertically) {
@@ -45,7 +48,7 @@ fun AudioSettings(vm: MusicViewModel, preferences: ListeningPreferences) {
         Text("Enable audio effects", modifier = Modifier.weight(1f))
         Switch(settings.enabled, { enabled -> vm.updatePreferences { it.copy(equalizer = it.equalizer.copy(enabled = enabled)) } })
     }
-    Text(playback.eqStatus ?: "Start playback to check equalizer availability on this device.", color = Muted)
+    Text(eqStatus ?: "Start playback to check equalizer availability on this device.", color = Muted)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         EqualizerPreset.entries.forEach { preset -> Pill(preset.label, settings.preset == preset) {
             vm.updatePreferences { it.copy(equalizer = it.equalizer.copy(preset = preset)) }
